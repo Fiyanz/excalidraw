@@ -142,8 +142,10 @@ import { ExcalidrawPlusIframeExport } from "./ExcalidrawPlusIframeExport";
 
 import "./index.scss";
 
-import { ExcalidrawPlusPromoBanner } from "./components/ExcalidrawPlusPromoBanner";
 import { AppSidebar } from "./components/AppSidebar";
+import { WorkspaceManager } from "./components/WorkspaceManager";
+import { WorkspaceBar } from "./components/WorkspaceBar";
+import { workspaceApi } from "./data/workspaceApi";
 
 import type { CollabAPI } from "./collab/Collab";
 
@@ -768,6 +770,61 @@ const ExcalidrawWrapper = () => {
 
   const localStorageQuotaExceeded = useAtomValue(localStorageQuotaExceededAtom);
 
+  const [showWorkspaceManager, setShowWorkspaceManager] = useState(false);
+  const [activeWorkspaceId, setActiveWorkspaceId] = useState<string | null>(null);
+  const [activeWorkspaceName, setActiveWorkspaceName] = useState<string | null>(null);
+  const [workspaceSaving, setWorkspaceSaving] = useState(false);
+
+  const handleWorkspaceChange = useCallback((id: string | null, name: string | null) => {
+    setActiveWorkspaceId(id);
+    setActiveWorkspaceName(name);
+  }, []);
+
+  const handleQuickSave = useCallback(async () => {
+    if (!activeWorkspaceId || !excalidrawAPI || workspaceSaving) {
+      return;
+    }
+    try {
+      setWorkspaceSaving(true);
+      const elements = excalidrawAPI.getSceneElements();
+      const appState = excalidrawAPI.getAppState();
+      const files = excalidrawAPI.getFiles();
+      await workspaceApi.saveWorkspace(activeWorkspaceId, {
+        elements: elements as any,
+        appState: {
+          viewBackgroundColor: appState.viewBackgroundColor,
+          zoom: appState.zoom,
+          scrollX: appState.scrollX,
+          scrollY: appState.scrollY,
+          theme: appState.theme,
+        },
+        files: files || {},
+      });
+    } catch (error) {
+      console.error("Quick save failed:", error);
+    } finally {
+      setWorkspaceSaving(false);
+    }
+  }, [activeWorkspaceId, excalidrawAPI, workspaceSaving]);
+
+  // Keyboard shortcuts for workspace access
+  useEffect(() => {
+    const handleKeyDown = (e: KeyboardEvent) => {
+      // Ctrl+Shift+W: toggle workspace manager
+      if (e.ctrlKey && e.shiftKey && e.key === "W") {
+        e.preventDefault();
+        setShowWorkspaceManager((prev) => !prev);
+      }
+      // Ctrl+Shift+S: quick save
+      if (e.ctrlKey && e.shiftKey && e.key === "S") {
+        e.preventDefault();
+        handleQuickSave();
+      }
+    };
+    window.addEventListener("keydown", handleKeyDown);
+    return () => window.removeEventListener("keydown", handleKeyDown);
+  }, [handleQuickSave]);
+
   const onCollabDialogOpen = useCallback(
     () => setShareDialogState({ isOpen: true, type: "collaborationOnly" }),
     [setShareDialogState],
@@ -889,12 +946,6 @@ const ExcalidrawWrapper = () => {
 
           return (
             <div className="excalidraw-ui-top-right">
-              {excalidrawAPI?.getEditorInterface().formFactor === "desktop" && (
-                <ExcalidrawPlusPromoBanner
-                  isSignedIn={isExcalidrawPlusSignedUser}
-                />
-              )}
-
               {collabError.message && <CollabError collabError={collabError} />}
               <LiveCollaborationTrigger
                 isCollaborating={isCollaborating}
@@ -920,6 +971,7 @@ const ExcalidrawWrapper = () => {
           theme={appTheme}
           setTheme={(theme) => setAppTheme(theme)}
           refresh={() => forceRefresh((prev) => !prev)}
+          onWorkspacesOpen={() => setShowWorkspaceManager(true)}
         />
         <AppWelcomeScreen
           onCollabDialogOpen={onCollabDialogOpen}
@@ -988,6 +1040,22 @@ const ExcalidrawWrapper = () => {
         />
 
         <AppSidebar />
+
+        {showWorkspaceManager && excalidrawAPI && (
+          <WorkspaceManager
+            excalidrawAPI={excalidrawAPI}
+            onClose={() => setShowWorkspaceManager(false)}
+            activeWorkspaceId={activeWorkspaceId}
+            onWorkspaceChange={handleWorkspaceChange}
+          />
+        )}
+
+        <WorkspaceBar
+          workspaceName={activeWorkspaceName}
+          onOpen={() => setShowWorkspaceManager(true)}
+          onSave={handleQuickSave}
+          saving={workspaceSaving}
+        />
 
         {errorMessage && (
           <ErrorDialog onClose={() => setErrorMessage("")}>

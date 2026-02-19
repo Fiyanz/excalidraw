@@ -1,0 +1,103 @@
+.workspace-bar {
+  position: fixed;
+  bottom: 12px;
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 100;
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  background: var(--island-bg-color, #fff);
+  border: 1px solid var(--default-border-color, #e0e0e0);
+  border-radius: 10px;
+  padding: 4px;
+  box-shadow: 0 2px 12px rgba(0, 0, 0, 0.08),
+    0 1px 4px rgba(0, 0, 0, 0.04);
+  backdrop-filter: blur(8px);
+  font-family: "Assistant", system-ui, -apple-system, sans-serif;
+  transition: box-shadow 0.2s ease;
+
+  &:hover {
+    box-shadow: 0 4px 20px rgba(0, 0, 0, 0.12),
+      0 2px 6px rgba(0, 0, 0, 0.06);
+  }
+}
+
+.workspace-bar__name {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 10px;
+  border: none;
+  background: transparent;
+  border-radius: 8px;
+  cursor: pointer;
+  font-size: 13px;
+  color: var(--text-primary-color, #1b1b1f);
+  transition: background 0.15s ease;
+  white-space: nowrap;
+  max-width: 200px;
+
+  &:hover {
+    background: var(--button-hover-bg, rgba(0, 0, 0, 0.05));
+  }
+
+  &:active {
+    background: var(--button-hover-bg, rgba(0, 0, 0, 0.08));
+  }
+}
+
+.workspace-bar__icon {
+  font-size: 14px;
+  flex-shrink: 0;
+}
+
+.workspace-bar__label {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  font-weight: 500;
+}
+
+.workspace-bar__chevron {
+  font-size: 10px;
+  opacity: 0.5;
+  flex-shrink: 0;
+}
+
+.workspace-bar__save {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 32px;
+  height: 32px;
+  border: none;
+  background: transparent;
+  border-radius: 8px;
+  cursor: pointer;
+  font-size: 14px;
+  transition: background 0.15s ease;
+
+  &:hover:not(:disabled) {
+    background: var(--button-hover-bg, rgba(0, 0, 0, 0.05));
+  }
+
+  &:active:not(:disabled) {
+    background: var(--button-hover-bg, rgba(0, 0, 0, 0.08));
+  }
+
+  &:disabled {
+    opacity: 0.5;
+    cursor: not-allowed;
+  }
+}
+
+/* Dark theme support */
+.excalidraw.theme--dark .workspace-bar {
+  box-shadow: 0 2px 12px rgba(0, 0, 0, 0.3),
+    0 1px 4px rgba(0, 0, 0, 0.2);
+
+  &:hover {
+    box-shadow: 0 4px 20px rgba(0, 0, 0, 0.4),
+      0 2px 6px rgba(0, 0, 0, 0.3);
+  }
+}
