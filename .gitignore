@@ -26,4 +26,3 @@ dev-dist
 html
 meta*.json
 .claude
-api/index.mjs
