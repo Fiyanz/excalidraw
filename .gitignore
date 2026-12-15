@@ -1,4 +1,5 @@
 .DS_Store
+.env
 .env.development.local
 .env.local
 .env.production.local
@@ -9,7 +10,6 @@
 .idea
 .vercel
 .vscode
-.yarn
 *.log
 *.tgz
 build
@@ -19,8 +19,7 @@ logs
 node_modules
 npm-debug.log*
 package-lock.json
-yarn-debug.log*
-yarn-error.log*
+pnpm-debug.log*
 packages/excalidraw/types
 coverage
 dev-dist

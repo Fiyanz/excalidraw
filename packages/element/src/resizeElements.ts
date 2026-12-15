@@ -10,17 +10,17 @@ import {
 import {
   MIN_FONT_SIZE,
   SHIFT_LOCKING_ANGLE,
+  STICKY_NOTE_MIN_SIZE,
   rescalePoints,
   getFontString,
 } from "@excalidraw/common";
 
 import type { GlobalPoint } from "@excalidraw/math";
 
-import type { PointerDownState } from "@excalidraw/excalidraw/types";
-
 import type { Mutable } from "@excalidraw/common/utility-types";
 
 import {
+  flipBindingsToElement,
   getArrowLocalFixedPoints,
   unbindBindingElement,
   updateBoundElements,
@@ -34,13 +34,17 @@ import {
 } from "./bounds";
 import { LinearElementEditor } from "./linearElementEditor";
 import {
-  getBoundTextElement,
-  getBoundTextElementId,
-  getContainerElement,
   handleBindTextResize,
   getBoundTextMaxWidth,
   computeBoundTextPosition,
+  getBoundTextAngle,
+  isEllipseArcLabel,
 } from "./textElement";
+import {
+  getBoundTextElement,
+  getBoundTextElementId,
+  getContainerElement,
+} from "./boundText";
 import {
   getMinTextElementWidth,
   measureText,
@@ -48,19 +52,30 @@ import {
   getApproxMinLineHeight,
 } from "./textMeasurements";
 import { wrapText } from "./textWrapping";
+import { flipEllipseArc } from "./ellipseArc";
+
 import {
   isArrowElement,
   isBindingElement,
   isBoundToContainer,
   isElbowArrow,
+  isEllipseArcElement,
   isFrameLikeElement,
   isFreeDrawElement,
   isImageElement,
   isLinearElement,
+  isStickyNoteElement,
   isTextElement,
 } from "./typeChecks";
 
 import { isInGroup } from "./groups";
+import {
+  getStickyNoteMinSize,
+  getStickyNoteResizeIntent,
+  updateStickyNoteLayout,
+} from "./stickyNote";
+
+import type { RenderEnvironment } from "./renderEnvironment";
 
 import type { Scene } from "./Scene";
 
@@ -79,13 +94,15 @@ import type {
   ExcalidrawImageElement,
   ElementsMap,
   ExcalidrawElbowArrowElement,
+  ExcalidrawEllipseElement,
   ExcalidrawArrowElement,
 } from "./types";
 import type { ElementUpdate } from "./mutateElement";
+import type { OriginalElementsMap } from "./types";
 
 // Returns true when transform (resizing/rotation) happened
 export const transformElements = (
-  originalElements: PointerDownState["originalElements"],
+  originalElements: OriginalElementsMap,
   transformHandleType: MaybeTransformHandleType,
   selectedElements: readonly NonDeletedExcalidrawElement[],
   scene: Scene,
@@ -96,6 +113,7 @@ export const transformElements = (
   pointerY: number,
   centerX: number,
   centerY: number,
+  renderEnvironment?: RenderEnvironment,
 ): boolean => {
   const elementsMap = scene.getNonDeletedElementsMap();
   if (selectedElements.length === 1) {
@@ -109,7 +127,7 @@ export const transformElements = (
           pointerY,
           shouldRotateWithDiscreteAngle,
         );
-        updateBoundElements(element, scene);
+        updateBoundElements(element, scene, { renderEnvironment });
       }
     } else if (transformHandleType) {
       const elementId = selectedElements[0].id;
@@ -141,12 +159,13 @@ export const transformElements = (
           {
             shouldMaintainAspectRatio,
             shouldResizeFromCenter,
+            renderEnvironment,
           },
         );
       }
     }
     if (isTextElement(element)) {
-      updateBoundElements(element, scene);
+      updateBoundElements(element, scene, { renderEnvironment });
     }
     return true;
   } else if (selectedElements.length > 1) {
@@ -160,6 +179,7 @@ export const transformElements = (
         shouldRotateWithDiscreteAngle,
         centerX,
         centerY,
+        renderEnvironment,
       );
       return true;
     } else if (transformHandleType) {
@@ -191,6 +211,7 @@ export const transformElements = (
           nextWidth,
           nextHeight,
           originalBoundingBox,
+          renderEnvironment,
         },
       );
 
@@ -234,7 +255,7 @@ const rotateSingleElement = (
   if (isBindingElement(element)) {
     update = {
       ...update,
-    } as ElementUpdate<ExcalidrawArrowElement>;
+    } as ElementUpdate<NonDeletedExcalidrawElement>;
 
     if (element.startBinding) {
       unbindBindingElement(element, "start", scene);
@@ -257,7 +278,7 @@ const rotateSingleElement = (
         scene.getNonDeletedElementsMap(),
       );
       scene.mutateElement(textElement, {
-        angle,
+        angle: getBoundTextAngle(element),
         x,
         y,
       });
@@ -315,8 +336,18 @@ export const resizeSingleTextElement = (
   shouldResizeFromCenter: boolean,
   nextWidth: number,
   nextHeight: number,
+  renderEnvironment?: RenderEnvironment,
 ) => {
   const elementsMap = scene.getNonDeletedElementsMap();
+
+  // a corner follows the axis it grows most, as keeping the aspect ratio
+  // does (which text always does)
+  if (transformHandleType.length === 2) {
+    nextHeight = Math.max(
+      nextHeight,
+      (nextWidth / origElement.width) * origElement.height,
+    );
+  }
 
   const metricsWidth = element.width * (nextHeight / element.height);
 
@@ -357,6 +388,7 @@ export const resizeSingleTextElement = (
         fontFamily: element.fontFamily,
       }),
       element.lineHeight,
+      renderEnvironment,
     );
 
     const newWidth = Math.max(minWidth, nextWidth);
@@ -365,11 +397,13 @@ export const resizeSingleTextElement = (
       element.originalText,
       getFontString(element),
       Math.abs(newWidth),
+      renderEnvironment,
     );
     const metrics = measureText(
       text,
       getFontString(element),
       element.lineHeight,
+      renderEnvironment,
     );
 
     const newHeight = metrics.height;
@@ -388,7 +422,7 @@ export const resizeSingleTextElement = (
       shouldResizeFromCenter,
     );
 
-    const resizedElement: Partial<ExcalidrawTextElement> = {
+    const resizedElement: Partial<NonDeleted<ExcalidrawTextElement>> = {
       width: Math.abs(newWidth),
       height: Math.abs(metrics.height),
       x: newOrigin.x,
@@ -402,7 +436,7 @@ export const resizeSingleTextElement = (
 };
 
 const rotateMultipleElements = (
-  originalElements: PointerDownState["originalElements"],
+  originalElements: OriginalElementsMap,
   elements: readonly NonDeletedExcalidrawElement[],
   scene: Scene,
   pointerX: number,
@@ -410,6 +444,7 @@ const rotateMultipleElements = (
   shouldRotateWithDiscreteAngle: boolean,
   centerX: number,
   centerY: number,
+  renderEnvironment?: RenderEnvironment,
 ) => {
   const elementsMap = scene.getNonDeletedElementsMap();
   let centerAngle =
@@ -424,7 +459,11 @@ const rotateMultipleElements = (
     NonDeletedExcalidrawElement
   >(elements.map((element) => [element.id, element]));
 
-  for (const element of elements) {
+  const arrowsLast = elements
+    .slice()
+    .sort((a, b) => Number(isArrowElement(a)) - Number(isArrowElement(b)));
+
+  for (const element of arrowsLast) {
     if (!isFrameLikeElement(element)) {
       const [x1, y1, x2, y2] = getElementAbsoluteCoords(element, elementsMap);
       const cx = (x1 + x2) / 2;
@@ -452,6 +491,7 @@ const rotateMultipleElements = (
 
       updateBoundElements(element, scene, {
         simultaneouslyUpdated: elements,
+        renderEnvironment,
       });
 
       if (isBindingElement(element)) {
@@ -478,7 +518,7 @@ const rotateMultipleElements = (
         scene.mutateElement(boundText, {
           x,
           y,
-          angle: normalizeRadians((centerAngle + origAngle) as Radians),
+          angle: getBoundTextAngle(element),
         });
       }
     }
@@ -722,8 +762,8 @@ const getResizedOrigin = (
 export const resizeSingleElement = (
   nextWidth: number,
   nextHeight: number,
-  latestElement: ExcalidrawElement,
-  origElement: ExcalidrawElement,
+  latestElement: NonDeletedExcalidrawElement,
+  origElement: NonDeletedExcalidrawElement,
   originalElementsMap: ElementsMap,
   scene: Scene,
   handleDirection: TransformHandleDirection,
@@ -731,10 +771,12 @@ export const resizeSingleElement = (
     shouldInformMutation = true,
     shouldMaintainAspectRatio = false,
     shouldResizeFromCenter = false,
+    renderEnvironment,
   }: {
     shouldMaintainAspectRatio?: boolean;
     shouldResizeFromCenter?: boolean;
     shouldInformMutation?: boolean;
+    renderEnvironment?: RenderEnvironment;
   } = {},
 ) => {
   if (isTextElement(latestElement) && isTextElement(origElement)) {
@@ -746,14 +788,59 @@ export const resizeSingleElement = (
       shouldResizeFromCenter,
       nextWidth,
       nextHeight,
+      renderEnvironment,
     );
   }
 
-  let boundTextFont: { fontSize?: number } = {};
+  // Constraints and font scaling use magnitudes. Keep the signs for the
+  // geometry below, where crossing the opposite edge flips the element.
+  const flipFactorX = nextWidth < 0 ? -1 : 1;
+  const flipFactorY = nextHeight < 0 ? -1 : 1;
+  nextWidth = Math.abs(nextWidth);
+  nextHeight = Math.abs(nextHeight);
+
   const elementsMap = scene.getNonDeletedElementsMap();
   const boundTextElement = getBoundTextElement(latestElement, elementsMap);
+  const isResizingStickyNote = isStickyNoteElement(latestElement);
+  let minSize: { width: number; height: number } | undefined;
+  if (isResizingStickyNote) {
+    // A note must fit one line at its label's font ceiling.
+    minSize = boundTextElement
+      ? getStickyNoteMinSize({
+          fontSize: boundTextElement.baseFontSize ?? boundTextElement.fontSize,
+          fontFamily: boundTextElement.fontFamily,
+        })
+      : { width: STICKY_NOTE_MIN_SIZE, height: STICKY_NOTE_MIN_SIZE };
+  } else if (boundTextElement && !shouldMaintainAspectRatio) {
+    minSize = {
+      width: getApproxMinLineWidth(
+        getFontString(boundTextElement),
+        boundTextElement.lineHeight,
+        renderEnvironment,
+      ),
+      height: getApproxMinLineHeight(
+        boundTextElement.fontSize,
+        boundTextElement.lineHeight,
+      ),
+    };
+  }
 
-  if (boundTextElement) {
+  if (minSize) {
+    nextWidth = Math.max(nextWidth, minSize.width);
+    nextHeight = Math.max(nextHeight, minSize.height);
+    if (shouldMaintainAspectRatio) {
+      // Both dimensions must use the same scale even at the minimum size.
+      const scale = Math.max(
+        nextWidth / origElement.width,
+        nextHeight / origElement.height,
+      );
+      nextWidth = origElement.width * scale;
+      nextHeight = origElement.height * scale;
+    }
+  }
+
+  let boundTextFont: { fontSize?: number } = {};
+  if (boundTextElement && !isResizingStickyNote) {
     const stateOfBoundTextElementAtResize = originalElementsMap.get(
       boundTextElement.id,
     ) as typeof boundTextElement | undefined;
@@ -780,19 +867,11 @@ export const resizeSingleElement = (
       boundTextFont = {
         fontSize: nextFont.size,
       };
-    } else {
-      const minWidth = getApproxMinLineWidth(
-        getFontString(boundTextElement),
-        boundTextElement.lineHeight,
-      );
-      const minHeight = getApproxMinLineHeight(
-        boundTextElement.fontSize,
-        boundTextElement.lineHeight,
-      );
-      nextWidth = Math.max(nextWidth, minWidth);
-      nextHeight = Math.max(nextHeight, minHeight);
     }
   }
+
+  nextWidth *= flipFactorX;
+  nextHeight *= flipFactorY;
 
   const rescaledPoints = rescalePointsInElement(
     origElement,
@@ -865,7 +944,7 @@ export const resizeSingleElement = (
     shouldMaintainAspectRatio
   ) {
     const fontSize =
-      (nextWidth / latestElement.width) * boundTextElement.fontSize;
+      (Math.abs(nextWidth) / latestElement.width) * boundTextElement.fontSize;
     if (fontSize < MIN_FONT_SIZE) {
       return;
     }
@@ -884,6 +963,13 @@ export const resizeSingleElement = (
       height: Math.abs(nextHeight),
       ...rescaledPoints,
     };
+
+    if (origElement.type === "ellipse" && origElement.arc) {
+      updates = {
+        ...updates,
+        arc: flipEllipseArc(origElement.arc, nextWidth < 0, nextHeight < 0),
+      } as ElementUpdate<ExcalidrawEllipseElement>;
+    }
 
     if (isBindingElement(latestElement)) {
       if (latestElement.startBinding) {
@@ -909,23 +995,52 @@ export const resizeSingleElement = (
       isDragging: false,
     });
 
-    if (boundTextElement && boundTextFont != null) {
-      scene.mutateElement(boundTextElement, {
-        fontSize: boundTextFont.fontSize,
+    if (isStickyNoteElement(latestElement)) {
+      updateStickyNoteLayout(latestElement, scene, {
+        ...getStickyNoteResizeIntent(
+          latestElement,
+          originalElementsMap,
+          handleDirection,
+          {
+            proportional: shouldMaintainAspectRatio,
+            fromCenter: shouldResizeFromCenter,
+          },
+        ),
+        // the arrow pass below is this function's — keep it single
+        bindings: false,
+        renderEnvironment,
       });
+    } else {
+      if (boundTextElement && boundTextFont != null) {
+        scene.mutateElement(boundTextElement, {
+          fontSize: boundTextFont.fontSize,
+        });
+      }
+      handleBindTextResize(
+        latestElement,
+        scene,
+        handleDirection,
+        shouldMaintainAspectRatio,
+        shouldResizeFromCenter,
+        flipFactorY < 0,
+        renderEnvironment,
+      );
     }
-    handleBindTextResize(
-      latestElement,
-      scene,
-      handleDirection,
-      shouldMaintainAspectRatio,
-    );
 
-    updateBoundElements(latestElement, scene);
+    if (isEllipseArcElement(latestElement)) {
+      flipBindingsToElement(
+        latestElement,
+        nextWidth < 0,
+        nextHeight < 0,
+        scene,
+        originalElementsMap,
+      );
+    }
+    updateBoundElements(latestElement, scene, { renderEnvironment });
   }
 };
 
-const getNextSingleWidthAndHeightFromPointer = (
+export const getNextSingleWidthAndHeightFromPointer = (
   latestElement: ExcalidrawElement,
   origElement: ExcalidrawElement,
   handleDirection: TransformHandleDirection,
@@ -1160,6 +1275,7 @@ export const resizeMultipleElements = (
     nextHeight,
     nextWidth,
     originalBoundingBox,
+    renderEnvironment,
   }: {
     nextWidth?: number;
     nextHeight?: number;
@@ -1169,6 +1285,7 @@ export const resizeMultipleElements = (
     flipByY?: boolean;
     // added to improve performance
     originalBoundingBox?: BoundingBox;
+    renderEnvironment?: RenderEnvironment;
   } = {},
 ) => {
   // in the case of just flipping, there is no need to specify the next width and height
@@ -1200,7 +1317,10 @@ export const resizeMultipleElements = (
       }[],
       element,
     ) => {
-      const origElement = originalElementsMap!.get(element.id);
+      // originalElementsMap holds snapshots of the (non-deleted) selection
+      const origElement = originalElementsMap!.get(element.id) as
+        | NonDeletedExcalidrawElement
+        | undefined;
       if (origElement) {
         acc.push({ orig: origElement, latest: element });
       }
@@ -1239,9 +1359,12 @@ export const resizeMultipleElements = (
       ];
     }, [] as ExcalidrawTextElementWithContainer[]);
 
-    boundingBox = getCommonBoundingBox(
-      targetElements.map(({ orig }) => orig).concat(boundTextElements),
-    );
+    boundingBox = getCommonBoundingBox([
+      ...targetElements
+        .map(({ orig }) => orig)
+        .filter((orig) => !isEllipseArcLabel(orig, originalElementsMap!)),
+      ...boundTextElements,
+    ]);
   }
   const { minX, minY, maxX, maxY, midX, midY } = boundingBox;
   const width = maxX - minX;
@@ -1339,6 +1462,7 @@ export const resizeMultipleElements = (
         startBinding?: ExcalidrawElbowArrowElement["startBinding"];
         endBinding?: ExcalidrawElbowArrowElement["endBinding"];
         fixedSegments?: ExcalidrawElbowArrowElement["fixedSegments"];
+        arc?: ExcalidrawEllipseElement["arc"];
       };
     }[] = [];
 
@@ -1378,6 +1502,11 @@ export const resizeMultipleElements = (
         angle,
         ...rescaledPoints,
       };
+
+      if (orig.type === "ellipse" && orig.arc) {
+        // also when not flipped: dragging back across undoes an earlier flip
+        update.arc = flipEllipseArc(orig.arc, flipByX, flipByY);
+      }
 
       if (isElbowArrow(orig)) {
         // Mirror fixed point binding for elbow arrows
@@ -1436,7 +1565,8 @@ export const resizeMultipleElements = (
         getBoundTextElementId(orig) ?? "",
       ) as ExcalidrawTextElementWithContainer | undefined;
 
-      if (boundTextElement) {
+      // sticky notes derive their label's size from the layout below
+      if (boundTextElement && !isStickyNoteElement(orig)) {
         if (keepAspectRatio) {
           const newFontSize = boundTextElement.fontSize * scale;
           if (newFontSize < MIN_FONT_SIZE) {
@@ -1454,6 +1584,11 @@ export const resizeMultipleElements = (
       });
     }
 
+    elementsAndUpdates.sort(
+      (a, b) =>
+        Number(isArrowElement(a.element)) - Number(isArrowElement(b.element)),
+    );
+
     const elementsToUpdate = elementsAndUpdates.map(({ element }) => element);
     const resizedElementsMap = new Map<
       ExcalidrawElement["id"],
@@ -1464,13 +1599,40 @@ export const resizeMultipleElements = (
       element,
       update: { boundTextFontSize, ...update },
     } of elementsAndUpdates) {
-      const { angle } = update;
-
       scene.mutateElement(element, update);
 
-      updateBoundElements(element, scene, {
-        simultaneouslyUpdated: elementsToUpdate,
-      });
+      if (isStickyNoteElement(element)) {
+        // the content correction runs before the (single) arrow pass, which
+        // must still skip arrows resized in the same gesture
+        updateStickyNoteLayout(element, scene, {
+          ...getStickyNoteResizeIntent(
+            element,
+            originalElementsMap,
+            handleDirection,
+            {
+              proportional: keepAspectRatio,
+              fromCenter: shouldResizeFromCenter,
+              flip: flipByX || flipByY,
+            },
+          ),
+          bindings: { simultaneouslyUpdated: elementsToUpdate },
+          renderEnvironment,
+        });
+      } else {
+        if (isEllipseArcElement(element)) {
+          flipBindingsToElement(
+            element,
+            flipByX,
+            flipByY,
+            scene,
+            originalElementsMap,
+          );
+        }
+        updateBoundElements(element, scene, {
+          simultaneouslyUpdated: elementsToUpdate,
+          renderEnvironment,
+        });
+      }
 
       if (isBindingElement(element)) {
         if (element.startBinding) {
@@ -1486,12 +1648,26 @@ export const resizeMultipleElements = (
       }
 
       const boundTextElement = getBoundTextElement(element, elementsMap);
-      if (boundTextElement && boundTextFontSize) {
+      if (
+        boundTextElement &&
+        boundTextFontSize &&
+        !isStickyNoteElement(element)
+      ) {
         scene.mutateElement(boundTextElement, {
           fontSize: boundTextFontSize,
-          angle: isLinearElement(element) ? undefined : angle,
+          angle: isLinearElement(element)
+            ? undefined
+            : getBoundTextAngle(element),
         });
-        handleBindTextResize(element, scene, handleDirection, true);
+        handleBindTextResize(
+          element,
+          scene,
+          handleDirection,
+          true,
+          shouldResizeFromCenter,
+          flipByY,
+          renderEnvironment,
+        );
       }
     }
 

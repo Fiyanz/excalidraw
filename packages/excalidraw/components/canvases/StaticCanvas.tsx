@@ -7,15 +7,24 @@ import type {
   NonDeletedSceneElementsMap,
 } from "@excalidraw/element/types";
 
-import { isRenderThrottlingEnabled } from "../../reactUtils";
-import { renderStaticScene } from "../../renderer/staticScene";
+import type { RoughCanvas } from "@excalidraw/sloppy";
 
+import { isRenderThrottlingEnabled } from "../../reactUtils";
+import { frameTime } from "../../remoteTransforms";
+import { AnimationController } from "../../renderer/animation";
+import {
+  cancelStaticSceneThrottle,
+  renderStaticScene,
+} from "../../renderer/staticScene";
+
+import type { RemoteTransforms } from "../../remoteTransforms";
+import type { Renderer } from "../../scene/Renderer";
 import type {
   RenderableElementsMap,
   StaticCanvasRenderConfig,
+  StaticSceneRenderConfig,
 } from "../../scene/types";
 import type { AppState, StaticCanvasAppState } from "../../types";
-import type { RoughCanvas } from "roughjs/bin/canvas";
 
 type StaticCanvasProps = {
   canvas: HTMLCanvasElement;
@@ -23,16 +32,78 @@ type StaticCanvasProps = {
   elementsMap: RenderableElementsMap;
   allElementsMap: NonDeletedSceneElementsMap;
   visibleElements: readonly NonDeletedExcalidrawElement[];
-  sceneNonce: number | undefined;
+  canvasNonce: string;
   selectionNonce: number | undefined;
   scale: number;
   appState: StaticCanvasAppState;
   renderConfig: StaticCanvasRenderConfig;
+  remoteTransforms: RemoteTransforms;
+  renderer: Renderer;
+};
+
+/**
+ * Draws the scene on every frame for as long as elements glide: they move
+ * without React re-rendering.
+ */
+const startTransformLoop = (
+  animationKey: symbol,
+  rendererParams: React.RefObject<StaticSceneRenderConfig | null>,
+  remoteTransforms: RemoteTransforms,
+) => {
+  const canvas = rendererParams.current?.canvas;
+  const ownerDocument = canvas?.ownerDocument;
+  if (
+    !canvas ||
+    !ownerDocument?.defaultView ||
+    AnimationController.running(animationKey)
+  ) {
+    return;
+  }
+  // The animation frame draws the most recent scene, superseding queued paints.
+  cancelStaticSceneThrottle(canvas);
+  AnimationController.start<{ gliding: true }>(
+    animationKey,
+    ({ state }) => {
+      if (!state) {
+        // the first call comes at once, outside a frame
+        return { gliding: true };
+      }
+      if (!rendererParams.current) {
+        return undefined;
+      }
+      const now = frameTime(ownerDocument);
+      remoteTransforms.renderOverlays(now);
+      renderStaticScene(rendererParams.current, false);
+      // the frame that shows everything where it is, is the last one
+      return remoteTransforms.isAnimating(now) ? state : undefined;
+    },
+    ownerDocument.defaultView,
+  );
 };
 
 const StaticCanvas = (props: StaticCanvasProps) => {
   const wrapperRef = useRef<HTMLDivElement>(null);
   const isComponentMounted = useRef(false);
+  const rendererParams = useRef(null as StaticSceneRenderConfig | null);
+  // unique per mounted instance, so editors don't share the animation slot
+  const animationKeyRef = useRef<symbol | null>(null);
+  if (animationKeyRef.current === null) {
+    animationKeyRef.current = Symbol("staticSceneTransforms");
+  }
+  const animationKey = animationKeyRef.current;
+
+  useEffect(() => {
+    return () => {
+      AnimationController.cancel(animationKey);
+    };
+  }, [animationKey]);
+
+  const { remoteTransforms } = props;
+  useEffect(() => {
+    return remoteTransforms.subscribe(() => {
+      startTransformLoop(animationKey, rendererParams, remoteTransforms);
+    });
+  }, [remoteTransforms, animationKey]);
 
   useEffect(() => {
     props.canvas.style.width = `${props.appState.width}px`;
@@ -56,19 +127,22 @@ const StaticCanvas = (props: StaticCanvasProps) => {
       canvas.classList.add("excalidraw__canvas", "static");
     }
 
-    renderStaticScene(
-      {
-        canvas,
-        rc: props.rc,
-        scale: props.scale,
-        elementsMap: props.elementsMap,
-        allElementsMap: props.allElementsMap,
-        visibleElements: props.visibleElements,
-        appState: props.appState,
-        renderConfig: props.renderConfig,
-      },
-      isRenderThrottlingEnabled(),
-    );
+    rendererParams.current = {
+      canvas,
+      rc: props.rc,
+      scale: props.scale,
+      elementsMap: props.elementsMap,
+      allElementsMap: props.allElementsMap,
+      visibleElements: props.visibleElements,
+      renderer: props.renderer,
+      appState: props.appState,
+      renderConfig: props.renderConfig,
+    };
+    if (AnimationController.running(animationKey)) {
+      // elements are gliding: the next frame draws this
+      return;
+    }
+    renderStaticScene(rendererParams.current, isRenderThrottlingEnabled());
   });
 
   return <div className="excalidraw__canvas-wrapper" ref={wrapperRef} />;
@@ -110,10 +184,10 @@ const areEqual = (
   nextProps: StaticCanvasProps,
 ) => {
   if (
-    prevProps.sceneNonce !== nextProps.sceneNonce ||
+    prevProps.canvasNonce !== nextProps.canvasNonce ||
     prevProps.scale !== nextProps.scale ||
     // we need to memoize on elementsMap because they may have renewed
-    // even if sceneNonce didn't change (e.g. we filter elements out based
+    // even if canvasNonce didn't change (e.g. we filter elements out based
     // on appState)
     prevProps.elementsMap !== nextProps.elementsMap ||
     prevProps.visibleElements !== nextProps.visibleElements

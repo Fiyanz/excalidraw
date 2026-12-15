@@ -1,54 +1,18 @@
 services:
-  excalidraw:
-    build:
-      context: .
-      args:
-        - NODE_ENV=development
-    container_name: excalidraw
-    ports:
-      - "3000:80"
-    restart: on-failure
-    depends_on:
-      workspace-api:
-        condition: service_started
-    volumes:
-      - ./nginx.conf:/etc/nginx/conf.d/default.conf:ro
-
-  workspace-api:
-    build:
-      context: ./workspace-api
-    container_name: workspace-api
-    restart: on-failure
-    depends_on:
-      postgres:
-        condition: service_healthy
-    environment:
-      - PORT=3002
-      - DB_HOST=postgres
-      - DB_PORT=5432
-      - DB_NAME=excalidraw_workspaces
-      - DB_USER=excalidraw
-      - DB_PASSWORD=excalidraw
-
-  excalidraw-room:
-    image: excalidraw/excalidraw-room:latest
-    container_name: excalidraw-room
-    restart: on-failure
-    environment:
-      - PORT=3003
-
   postgres:
     image: postgres:16-alpine
     container_name: excalidraw-postgres
-    restart: on-failure
+    restart: unless-stopped
+    ports:
+      - "5432:5432"
     environment:
-      - POSTGRES_DB=excalidraw_workspaces
+      - POSTGRES_DB=excalidraw
       - POSTGRES_USER=excalidraw
       - POSTGRES_PASSWORD=excalidraw
     volumes:
       - pgdata:/var/lib/postgresql/data
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U excalidraw -d excalidraw_workspaces"]
+      test: ["CMD-SHELL", "pg_isready -U excalidraw -d excalidraw"]
       interval: 5s
       timeout: 5s
       retries: 5

@@ -1,20 +1,11 @@
 {
-  "public": true,
   "headers": [
     {
       "source": "/(.*)",
       "headers": [
         {
-          "key": "Access-Control-Allow-Origin",
-          "value": "https://excalidraw.com"
-        },
-        {
           "key": "X-Content-Type-Options",
           "value": "nosniff"
-        },
-        {
-          "key": "Feature-Policy",
-          "value": "*"
         },
         {
           "key": "Referrer-Policy",
@@ -28,10 +19,6 @@
         {
           "key": "Cache-Control",
           "value": "public, max-age=31536000"
-        },
-        {
-          "key": "Access-Control-Allow-Origin",
-          "value": "https://excalidraw.com"
         }
       ]
     },
@@ -65,6 +52,32 @@
       "destination": "https://marketplace.visualstudio.com/items?itemName=pomdtr.excalidraw-editor"
     }
   ],
+  "functions": {
+    "api/index.ts": {
+      "maxDuration": 60,
+      "memory": 1024
+    }
+  },
+  "rewrites": [
+    {
+      "source": "/api/(.*)",
+      "destination": "/api"
+    },
+    {
+      "source": "/w/(.*)",
+      "destination": "/index.html"
+    },
+    {
+      "source": "/share/(.*)",
+      "destination": "/index.html"
+    },
+    {
+      "source": "/excalidraw-plus-export",
+      "destination": "/index.html"
+    }
+  ],
+  "framework": null,
+  "buildCommand": "pnpm build",
   "outputDirectory": "excalidraw-app/build",
-  "installCommand": "yarn install"
+  "installCommand": "pnpm install --frozen-lockfile --config.confirm-modules-purge=false"
 }

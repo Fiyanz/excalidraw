@@ -1,0 +1,112 @@
+@keyframes exc-icon-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+.exc-icon-spin {
+  animation: exc-icon-spin 1s linear infinite;
+}
+
+.workspace-bar {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  width: 100%;
+  flex-shrink: 0;
+  margin-top: auto;
+  padding: 10px 12px 0;
+  border-top: 1px solid
+    var(--sidebar-border-color, var(--default-border-color, #e0e0e0));
+  box-sizing: border-box;
+  background: transparent;
+
+  svg {
+    width: 1rem;
+    height: 1rem;
+    flex-shrink: 0;
+    display: block;
+  }
+}
+
+.workspace-bar__name {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  justify-content: flex-start;
+  gap: 8px;
+  padding: 6px 8px;
+  border: none;
+  background: transparent;
+  border-radius: var(--border-radius-lg, 8px);
+  cursor: pointer;
+  font-family: inherit;
+  font-size: 13px;
+  color: var(--color-on-surface, #1b1b1f);
+  white-space: nowrap;
+
+  &:hover {
+    background: var(--button-hover-bg, rgba(0, 0, 0, 0.05));
+  }
+}
+
+.workspace-bar__icon {
+  display: inline-flex;
+  align-items: center;
+  color: var(--icon-fill-color, currentColor);
+  flex-shrink: 0;
+}
+
+.workspace-bar__label {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  font-weight: 600;
+}
+
+.workspace-bar__status {
+  margin-left: auto;
+  flex-shrink: 0;
+  font-size: 11px;
+  padding: 2px 7px;
+  border-radius: 999px;
+  background: var(--color-surface-high, #f1f0ff);
+  color: var(--color-on-surface, #1b1b1f);
+
+  &.is-saved {
+    background: var(--color-success, #cafccc);
+    color: var(--color-success-text, #268029);
+  }
+
+  &.is-saving {
+    background: var(--color-surface-primary-container, #e0dfff);
+    color: var(--color-on-primary-container, #030064);
+  }
+
+  &.is-error {
+    background: var(--color-danger-background, #fff0f0);
+    color: var(--color-danger-color, #700000);
+  }
+}
+
+.workspace-bar__action {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 30px;
+  height: 30px;
+  border: none;
+  background: transparent;
+  color: var(--icon-fill-color, #1b1b1f);
+  border-radius: var(--border-radius-lg, 8px);
+  cursor: pointer;
+
+  &:hover:not(:disabled) {
+    background: var(--button-hover-bg, rgba(0, 0, 0, 0.05));
+  }
+
+  &:disabled {
+    color: var(--color-disabled, #b8b8b8);
+    cursor: not-allowed;
+  }
+}

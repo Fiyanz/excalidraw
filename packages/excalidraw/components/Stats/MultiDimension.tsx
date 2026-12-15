@@ -4,9 +4,16 @@ import { useMemo } from "react";
 import { MIN_WIDTH_OR_HEIGHT } from "@excalidraw/common";
 import {
   getElementsInResizingFrame,
+  getNonDeletedElements,
   isFrameLikeElement,
   replaceAllElementsInFrame,
   updateBoundElements,
+} from "@excalidraw/element";
+import {
+  getStickyNoteResizeIntent,
+  isStickyNoteBoundText,
+  isStickyNoteElement,
+  updateStickyNoteLayout,
 } from "@excalidraw/element";
 import {
   rescalePointsInElement,
@@ -16,15 +23,14 @@ import { getBoundTextElement, handleBindTextResize } from "@excalidraw/element";
 
 import { isTextElement } from "@excalidraw/element";
 
-import { getCommonBounds } from "@excalidraw/utils";
+import { getCommonBounds } from "@excalidraw/element";
 
 import type {
   ElementsMap,
-  ExcalidrawElement,
-  NonDeletedSceneElementsMap,
+  NonDeletedExcalidrawElement,
 } from "@excalidraw/element/types";
 
-import type { Scene } from "@excalidraw/element";
+import type { RenderEnvironment, Scene } from "@excalidraw/element";
 
 import DragInput from "./DragInput";
 import { getAtomicUnits, getStepSizedValue, isPropertyEditable } from "./utils";
@@ -39,8 +45,7 @@ import type { AppState } from "../../types";
 
 interface MultiDimensionProps {
   property: "width" | "height";
-  elements: readonly ExcalidrawElement[];
-  elementsMap: NonDeletedSceneElementsMap;
+  elements: readonly NonDeletedExcalidrawElement[];
   atomicUnits: AtomicUnit[];
   scene: Scene;
   appState: AppState;
@@ -52,7 +57,7 @@ const getResizedUpdates = (
   anchorX: number,
   anchorY: number,
   scale: number,
-  origElement: ExcalidrawElement,
+  origElement: NonDeletedExcalidrawElement,
 ) => {
   const offsetX = origElement.x - anchorX;
   const offsetY = origElement.y - anchorY;
@@ -78,15 +83,42 @@ const resizeElementInGroup = (
   anchorY: number,
   property: MultiDimensionProps["property"],
   scale: number,
-  latestElement: ExcalidrawElement,
-  origElement: ExcalidrawElement,
+  latestElement: NonDeletedExcalidrawElement,
+  origElement: NonDeletedExcalidrawElement,
   originalElementsMap: ElementsMap,
   scene: Scene,
+  renderEnvironment?: RenderEnvironment,
 ) => {
   const elementsMap = scene.getNonDeletedElementsMap();
+
+  if (
+    isTextElement(latestElement) &&
+    isStickyNoteBoundText(latestElement, elementsMap)
+  ) {
+    // a group unit lists the note's label too; the note's layout owns it
+    // entirely (a direct scale here would overwrite the fitted size)
+    return;
+  }
+
   const updates = getResizedUpdates(anchorX, anchorY, scale, origElement);
 
   scene.mutateElement(latestElement, updates);
+
+  if (isStickyNoteElement(latestElement)) {
+    // group scaling is uniform: base height and font ceiling scale with the
+    // note (empty notes included); the layout runs the arrow pass itself
+    updateStickyNoteLayout(latestElement, scene, {
+      ...getStickyNoteResizeIntent(
+        latestElement,
+        originalElementsMap,
+        property === "width" ? "e" : "s",
+        { proportional: true, fromCenter: false },
+      ),
+      anchor: "top",
+      renderEnvironment,
+    });
+    return;
+  }
 
   const boundTextElement = getBoundTextElement(
     origElement,
@@ -94,7 +126,7 @@ const resizeElementInGroup = (
   );
   if (boundTextElement) {
     const newFontSize = boundTextElement.fontSize * scale;
-    updateBoundElements(latestElement, scene);
+    updateBoundElements(latestElement, scene, { renderEnvironment });
     const latestBoundTextElement = elementsMap.get(boundTextElement.id);
     if (latestBoundTextElement && isTextElement(latestBoundTextElement)) {
       scene.mutateElement(latestBoundTextElement, {
@@ -105,6 +137,9 @@ const resizeElementInGroup = (
         scene,
         property === "width" ? "e" : "s",
         true,
+        false,
+        false,
+        renderEnvironment,
       );
     }
   }
@@ -117,10 +152,11 @@ const resizeGroup = (
   aspectRatio: number,
   anchor: GlobalPoint,
   property: MultiDimensionProps["property"],
-  latestElements: ExcalidrawElement[],
-  originalElements: ExcalidrawElement[],
+  latestElements: NonDeletedExcalidrawElement[],
+  originalElements: NonDeletedExcalidrawElement[],
   originalElementsMap: ElementsMap,
   scene: Scene,
+  renderEnvironment?: RenderEnvironment,
 ) => {
   // keep aspect ratio for groups
   if (property === "width") {
@@ -144,6 +180,7 @@ const resizeGroup = (
       origElement,
       originalElementsMap,
       scene,
+      renderEnvironment,
     );
   }
 };
@@ -199,6 +236,7 @@ const handleDimensionChange: DragInputCallbackType<
           originalElements,
           originalElementsMap,
           scene,
+          app.renderEnvironment,
         );
       } else {
         const [el] = elementsInUnit;
@@ -245,6 +283,7 @@ const handleDimensionChange: DragInputCallbackType<
             property === "width" ? "e" : "s",
             {
               shouldInformMutation: false,
+              renderEnvironment: app.renderEnvironment,
             },
           );
 
@@ -261,7 +300,6 @@ const handleDimensionChange: DragInputCallbackType<
               scene.getElementsIncludingDeleted(),
               nextElementsInFrame,
               latestElement,
-              app,
             );
 
             scene.replaceAllElements(updatedElements);
@@ -277,7 +315,7 @@ const handleDimensionChange: DragInputCallbackType<
 
   const changeInWidth = property === "width" ? accumulatedChange : 0;
   const changeInHeight = property === "height" ? accumulatedChange : 0;
-  const elementsToHighlight: ExcalidrawElement[] = [];
+  const elementsToHighlight: NonDeletedExcalidrawElement[] = [];
 
   for (const atomicUnit of atomicUnits) {
     const elementsInUnit = getElementsInAtomicUnit(
@@ -373,11 +411,13 @@ const handleDimensionChange: DragInputCallbackType<
 
         // Handle highlighting frame element candidates
         if (isFrameLikeElement(latestElement)) {
-          const nextElementsInFrame = getElementsInResizingFrame(
-            scene.getElementsIncludingDeleted(),
-            latestElement,
-            originalAppState,
-            scene.getNonDeletedElementsMap(),
+          const nextElementsInFrame = getNonDeletedElements(
+            getElementsInResizingFrame(
+              scene.getElementsIncludingDeleted(),
+              latestElement,
+              originalAppState,
+              scene.getNonDeletedElementsMap(),
+            ),
           );
 
           elementsToHighlight.push(...nextElementsInFrame);
@@ -416,7 +456,6 @@ const handleDragFinished: DragFinishedCallbackType = ({
       app.scene.getElementsIncludingDeleted(),
       nextElementsInFrame,
       latestElement,
-      app,
     );
 
     app.scene.replaceAllElements(updatedElements);
@@ -430,33 +469,24 @@ const handleDragFinished: DragFinishedCallbackType = ({
 const MultiDimension = ({
   property,
   elements,
-  elementsMap,
   atomicUnits,
   scene,
   appState,
 }: MultiDimensionProps) => {
   const sizes = useMemo(
     () =>
-      atomicUnits.map((atomicUnit) => {
-        const elementsInUnit = getElementsInAtomicUnit(atomicUnit, elementsMap);
-
+      atomicUnits.map((elementsInUnit) => {
         if (elementsInUnit.length > 1) {
-          const [x1, y1, x2, y2] = getCommonBounds(
-            elementsInUnit.map((el) => el.latest),
-          );
+          const [x1, y1, x2, y2] = getCommonBounds(elementsInUnit);
           return (
             Math.round((property === "width" ? x2 - x1 : y2 - y1) * 100) / 100
           );
         }
         const [el] = elementsInUnit;
 
-        return (
-          Math.round(
-            (property === "width" ? el.latest.width : el.latest.height) * 100,
-          ) / 100
-        );
+        return Math.round(el[property] * 100) / 100;
       }),
-    [elementsMap, atomicUnits, property],
+    [atomicUnits, property],
   );
 
   const value =

@@ -1,7 +1,14 @@
 import {
+  DiscordIcon,
   ExcalLogo,
+  GithubIcon,
+  XBrandIcon,
   eyeIcon,
+  historyIcon,
+  loginIcon,
+  share,
 } from "@excalidraw/excalidraw/components/icons";
+import { useI18n } from "@excalidraw/excalidraw/i18n";
 import { MainMenu } from "@excalidraw/excalidraw/index";
 import React from "react";
 
@@ -10,18 +17,28 @@ import { isDevEnv } from "@excalidraw/common";
 import type { Theme } from "@excalidraw/element/types";
 
 import { LanguageList } from "../app-language/LanguageList";
+import { GITHUB_REPO_URL } from "../app_constants";
+import { WORKSPACE_SHORTCUTS } from "../data/workspaceShortcuts";
 
 import { saveDebugState } from "./DebugCanvas";
+import { SaveIcon } from "./icons";
 
 export const AppMainMenu: React.FC<{
   onCollabDialogOpen: () => any;
   isCollaborating: boolean;
   isCollabEnabled: boolean;
   theme: Theme | "system";
-  setTheme: (theme: Theme | "system") => void;
   refresh: () => void;
+  isAuthenticated: boolean;
+  hasActiveWorkspace: boolean;
   onWorkspacesOpen: () => void;
+  onSaveWorkspace: () => void;
+  onHistoryOpen: () => void;
+  onShareOpen: () => void;
+  onAuthOpen: () => void;
 }> = React.memo((props) => {
+  const { t } = useI18n();
+
   return (
     <MainMenu>
       <MainMenu.DefaultItems.LoadScene />
@@ -41,12 +58,59 @@ export const AppMainMenu: React.FC<{
       <MainMenu.Separator />
       <MainMenu.Item
         icon={ExcalLogo}
+        shortcut={WORKSPACE_SHORTCUTS.open}
         onSelect={props.onWorkspacesOpen}
         className="highlighted"
       >
         Workspaces
       </MainMenu.Item>
-      <MainMenu.DefaultItems.Socials />
+      <MainMenu.Item
+        icon={SaveIcon}
+        shortcut={WORKSPACE_SHORTCUTS.save}
+        onSelect={props.onSaveWorkspace}
+      >
+        {props.hasActiveWorkspace ? "Save Workspace" : "Save to Cloud"}
+      </MainMenu.Item>
+      {props.hasActiveWorkspace && (
+        <>
+          <MainMenu.Item
+            icon={historyIcon}
+            shortcut={WORKSPACE_SHORTCUTS.history}
+            onSelect={props.onHistoryOpen}
+          >
+            Version History
+          </MainMenu.Item>
+          <MainMenu.Item icon={share} onSelect={props.onShareOpen}>
+            Share Workspace
+          </MainMenu.Item>
+        </>
+      )}
+      {!props.isAuthenticated && (
+        <MainMenu.Item icon={loginIcon} onSelect={props.onAuthOpen}>
+          Sign In
+        </MainMenu.Item>
+      )}
+      <MainMenu.ItemLink
+        icon={GithubIcon}
+        href={GITHUB_REPO_URL}
+        aria-label="GitHub"
+      >
+        GitHub
+      </MainMenu.ItemLink>
+      <MainMenu.ItemLink
+        icon={XBrandIcon}
+        href="https://x.com/excalidraw"
+        aria-label="X"
+      >
+        {t("labels.followUs")}
+      </MainMenu.ItemLink>
+      <MainMenu.ItemLink
+        icon={DiscordIcon}
+        href="https://discord.gg/UexuTaE"
+        aria-label="Discord"
+      >
+        {t("labels.discordChat")}
+      </MainMenu.ItemLink>
       {isDevEnv() && (
         <MainMenu.Item
           icon={eyeIcon}
@@ -66,11 +130,7 @@ export const AppMainMenu: React.FC<{
       )}
       <MainMenu.Separator />
       <MainMenu.DefaultItems.Preferences />
-      <MainMenu.DefaultItems.ToggleTheme
-        allowSystemTheme
-        theme={props.theme}
-        onSelect={props.setTheme}
-      />
+      <MainMenu.DefaultItems.ToggleTheme allowSystemTheme theme={props.theme} />
       <MainMenu.ItemCustom>
         <LanguageList style={{ width: "100%" }} />
       </MainMenu.ItemCustom>

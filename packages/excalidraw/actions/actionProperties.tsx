@@ -1,18 +1,16 @@
 import { pointFrom } from "@excalidraw/math";
 
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
 import {
+  BUCKET_FILL_BACKGROUND_PICKS,
+  COLOR_PALETTE,
   DEFAULT_ELEMENT_BACKGROUND_COLOR_PALETTE,
-  DEFAULT_ELEMENT_BACKGROUND_PICKS,
-  DEFAULT_ELEMENT_STROKE_COLOR_PALETTE,
-  DEFAULT_ELEMENT_STROKE_PICKS,
   ARROW_TYPE,
   DEFAULT_FONT_FAMILY,
   DEFAULT_FONT_SIZE,
-  FONT_FAMILY,
   ROUNDNESS,
-  STROKE_WIDTH,
+  STROKE_WIDTH_KEYS,
   VERTICAL_ALIGN,
   KEYS,
   randomInteger,
@@ -20,12 +18,20 @@ import {
   getFontFamilyString,
   getLineHeight,
   isTransparent,
+  getStrokeWidthByKey,
   reduceToCommonValue,
   invariant,
   FONT_SIZES,
+  type StrokeWidthKey,
 } from "@excalidraw/common";
 
-import { canBecomePolygon, getNonDeletedElements } from "@excalidraw/element";
+import {
+  canBecomePolygon,
+  normalizeStickyNote,
+  getNonDeletedElements,
+  isNonDeletedElement,
+  syncStickyNoteInk,
+} from "@excalidraw/element";
 
 import {
   bindBindingElement,
@@ -36,9 +42,12 @@ import {
 import { LinearElementEditor } from "@excalidraw/element";
 
 import { newElementWith } from "@excalidraw/element";
+import { getArrowheadForPicker } from "@excalidraw/element";
 
 import {
   getBoundTextElement,
+  getBaseFontSize,
+  getBaseFontSizeUpdate,
   redrawTextBoundingBox,
 } from "@excalidraw/element";
 
@@ -48,19 +57,35 @@ import {
   isElbowArrow,
   isLinearElement,
   isLineElement,
+  isStickyNoteElement,
   isTextElement,
   isUsingAdaptiveRadius,
 } from "@excalidraw/element";
 
-import { hasStrokeColor } from "@excalidraw/element";
+import {
+  getColorTargetElement,
+  getColorUpdate,
+  hasFillStyle,
+  hasStrokeColor,
+} from "@excalidraw/element";
 
 import {
   updateElbowArrowPoints,
-  CaptureUpdateAction,
+  updateElbowArrowRoute,
   toggleLinePolygonState,
 } from "@excalidraw/element";
 
-import { deriveStylesPanelMode } from "@excalidraw/common";
+import {
+  deriveStylesPanelMode,
+  isFontMetadataAvailable,
+} from "@excalidraw/common";
+
+import {
+  CaptureUpdateAction,
+  type CaptureUpdateActionType,
+} from "@excalidraw/history";
+
+import type { FontFamily } from "@excalidraw/common";
 
 import type { LocalPoint, Radians } from "@excalidraw/math";
 
@@ -68,20 +93,24 @@ import type {
   Arrowhead,
   ElementsMap,
   ExcalidrawBindableElement,
+  ExcalidrawElbowArrowElement,
   ExcalidrawElement,
+  ExcalidrawFreeDrawElement,
   ExcalidrawLinearElement,
   ExcalidrawTextElement,
-  FontFamilyValues,
+  FixedPointBinding,
+  StrokeVariability,
+  NonDeleted,
+  NonDeletedExcalidrawElement,
   TextAlign,
   VerticalAlign,
 } from "@excalidraw/element/types";
 
-import type { Scene } from "@excalidraw/element";
-
-import type { CaptureUpdateActionType } from "@excalidraw/element";
+import type { ElementUpdate, Scene } from "@excalidraw/element";
 
 import { trackEvent } from "../analytics";
 import { RadioSelection } from "../components/RadioSelection";
+import { IconButton } from "../components/IconButton";
 import { ColorPicker } from "../components/ColorPicker/ColorPicker";
 import { FontPicker } from "../components/FontPicker/FontPicker";
 import { IconPicker } from "../components/IconPicker";
@@ -124,12 +153,16 @@ import {
   sharpArrowIcon,
   roundArrowIcon,
   elbowArrowIcon,
-  ArrowheadCrowfootIcon,
-  ArrowheadCrowfootOneIcon,
-  ArrowheadCrowfootOneOrManyIcon,
+  ArrowheadCardinalityExactlyOneIcon,
+  ArrowheadCardinalityManyIcon,
+  ArrowheadCardinalityOneIcon,
+  ArrowheadCardinalityOneOrManyIcon,
+  ArrowheadCardinalityZeroOrManyIcon,
+  ArrowheadCardinalityZeroOrOneIcon,
+  strokeVariabilityConstantIcon,
+  strokeVariabilityVariableIcon,
 } from "../components/icons";
 
-import { Fonts } from "../fonts";
 import { getLanguage, t } from "../i18n";
 import {
   canHaveArrowheads,
@@ -145,6 +178,10 @@ import {
 
 import { getShortcutKey } from "../shortcut";
 
+import {
+  getColorTargetAppStateUpdates,
+  resolveColorTarget,
+} from "./colorTargets";
 import { register } from "./register";
 
 import type { AppClassProperties, AppState, Primitive } from "../types";
@@ -163,7 +200,7 @@ const getStylesPanelInfo = (app: AppClassProperties) => {
 export const changeProperty = (
   elements: readonly ExcalidrawElement[],
   appState: AppState,
-  callback: (element: ExcalidrawElement) => ExcalidrawElement,
+  callback: (element: NonDeletedExcalidrawElement) => ExcalidrawElement,
   includeBoundText = false,
 ) => {
   const selectedElementIds = arrayToMap(
@@ -177,7 +214,20 @@ export const changeProperty = (
       selectedElementIds.get(element.id) ||
       element.id === appState.editingTextElement?.id
     ) {
-      return callback(element);
+      // selected & editing elements are non-deleted
+      if (!isNonDeletedElement(element)) {
+        // SAFETY: This should never happen, but log it just in case
+        console.error(
+          "[NONDELETED][INVARIANT] changeProperty(): skipping deleted selected/editing element",
+        );
+      }
+      const nextElement = callback(element as NonDeletedExcalidrawElement);
+      // sticky notes keep their data invariants (never-transparent colors,
+      // solid fill, minimum size) whatever property was written; a no-op
+      // normalization returns the same object
+      return isStickyNoteElement(nextElement)
+        ? normalizeStickyNote(nextElement)
+        : nextElement;
     }
     return element;
   });
@@ -186,8 +236,12 @@ export const changeProperty = (
 export const getFormValue = function <T extends Primitive>(
   elements: readonly ExcalidrawElement[],
   app: AppClassProperties,
-  getAttribute: (element: ExcalidrawElement) => T,
-  isRelevantElement: true | ((element: ExcalidrawElement) => boolean),
+  /**
+   * input value (usually the element attribute value,
+   * but depends on what the action's PanelComponent input expects)
+   */
+  getValue: (element: ExcalidrawElement) => T,
+  elementPredicate: true | ((element: ExcalidrawElement) => boolean),
   defaultValue: T | ((isSomeElementSelected: boolean) => T),
 ): T {
   const editingTextElement = app.state.editingTextElement;
@@ -196,7 +250,7 @@ export const getFormValue = function <T extends Primitive>(
   let ret: T | null = null;
 
   if (editingTextElement) {
-    ret = getAttribute(editingTextElement);
+    ret = getValue(editingTextElement);
   }
 
   if (!ret) {
@@ -205,12 +259,12 @@ export const getFormValue = function <T extends Primitive>(
     if (hasSelection) {
       const selectedElements = app.scene.getSelectedElements(app.state);
       const targetElements =
-        isRelevantElement === true
+        elementPredicate === true
           ? selectedElements
-          : selectedElements.filter((el) => isRelevantElement(el));
+          : selectedElements.filter((el) => elementPredicate(el));
 
       ret =
-        reduceToCommonValue(targetElements, getAttribute) ??
+        reduceToCommonValue(targetElements, getValue) ??
         (typeof defaultValue === "function"
           ? defaultValue(true)
           : defaultValue);
@@ -252,6 +306,7 @@ const changeFontSize = (
   fallbackValue?: ExcalidrawTextElement["fontSize"],
 ) => {
   const newFontSizes = new Set<number>();
+  const elementsMap = app.scene.getNonDeletedElementsMap();
 
   const updatedElements = changeProperty(
     elements,
@@ -260,14 +315,17 @@ const changeFontSize = (
       if (isTextElement(oldElement)) {
         const newFontSize = getNewFontSize(oldElement);
         newFontSizes.add(newFontSize);
+        const container = app.scene.getContainerElement(oldElement);
 
-        let newElement: ExcalidrawTextElement = newElementWith(oldElement, {
-          fontSize: newFontSize,
-        });
+        let newElement: ExcalidrawTextElement = newElementWith(
+          oldElement,
+          getBaseFontSizeUpdate(oldElement, newFontSize, elementsMap),
+        );
         redrawTextBoundingBox(
           newElement,
-          app.scene.getContainerElement(oldElement),
+          container,
           app.scene,
+          app.renderEnvironment,
         );
 
         newElement = offsetElementAfterFontResize(
@@ -288,7 +346,9 @@ const changeFontSize = (
     includeBoundTextElement: true,
   }).forEach((element) => {
     if (isTextElement(element)) {
-      updateBoundElements(element, app.scene);
+      updateBoundElements(element, app.scene, {
+        renderEnvironment: app.renderEnvironment,
+      });
     }
   });
 
@@ -310,58 +370,75 @@ const changeFontSize = (
 // -----------------------------------------------------------------------------
 
 export const actionChangeStrokeColor = register<
-  Pick<AppState, "currentItemStrokeColor">
+  Partial<AppState> & { color?: string }
 >({
   name: "changeStrokeColor",
   label: "labels.stroke",
   trackEvent: false,
   perform: (elements, appState, value) => {
+    const { color, ...appStateUpdates } = value ?? {};
+    if (color === undefined) {
+      return {
+        appState: { ...appState, ...appStateUpdates },
+        captureUpdate: CaptureUpdateAction.EVENTUALLY,
+      };
+    }
+    // resolved from the state the action runs against — never from the
+    // render-time closure of the memoized picker (see `resolveColorTarget`)
+    const target = resolveColorTarget(appState, elements, "strokeColor");
+    const elementsMap = arrayToMap(elements);
+
     return {
-      ...(value?.currentItemStrokeColor && {
-        elements: changeProperty(
+      // a note and its label share one ink: coloring the label while editing
+      // it (no selection) colors the note too — the footer paints with it
+      elements: syncStickyNoteInk(
+        changeProperty(
           elements,
           appState,
-          (el) => {
-            return hasStrokeColor(el.type)
-              ? newElementWith(el, {
-                  strokeColor: value.currentItemStrokeColor,
-                })
-              : el;
-          },
+          (el) =>
+            hasStrokeColor(el.type)
+              ? newElementWith(
+                  el,
+                  getColorUpdate(el, "strokeColor", color, elementsMap),
+                )
+              : el,
           true,
         ),
-      }),
+        elementsMap,
+      ),
       appState: {
         ...appState,
-        ...value,
+        ...appStateUpdates,
+        ...getColorTargetAppStateUpdates(target, color),
       },
-      captureUpdate: !!value?.currentItemStrokeColor
-        ? CaptureUpdateAction.IMMEDIATELY
-        : CaptureUpdateAction.EVENTUALLY,
+      captureUpdate: CaptureUpdateAction.IMMEDIATELY,
     };
   },
-  PanelComponent: ({ elements, appState, updateData, app, data }) => {
+  PanelComponent: ({ elements, appState, updateData, app }) => {
     const { stylesPanelMode } = getStylesPanelInfo(app);
+    const target = resolveColorTarget(appState, elements, "strokeColor");
+    // a note has no stroke: its "stroke" is the ink of its text and footer
+    const label =
+      target.kind === "sticky" ? t("labels.textColor") : t("labels.stroke");
 
     return (
       <>
-        {stylesPanelMode === "full" && (
-          <h3 aria-hidden="true">{t("labels.stroke")}</h3>
-        )}
+        {stylesPanelMode === "full" && <h3 aria-hidden="true">{label}</h3>}
         <ColorPicker
-          topPicks={DEFAULT_ELEMENT_STROKE_PICKS}
-          palette={DEFAULT_ELEMENT_STROKE_COLOR_PALETTE}
+          topPicks={target.topPicks}
+          palette={target.palette}
+          customizableTopPicks={target.customizableTopPicks}
+          excludedColors={target.excludedColors}
           type="elementStroke"
-          label={t("labels.stroke")}
+          label={label}
           color={getFormValue(
             elements,
             app,
             (element) => element.strokeColor,
             true,
-            (hasSelection) =>
-              !hasSelection ? appState.currentItemStrokeColor : null,
+            (hasSelection) => (!hasSelection ? target.currentValue : null),
           )}
-          onChange={(color) => updateData({ currentItemStrokeColor: color })}
+          onChange={(color) => updateData({ color })}
           elements={elements}
           appState={appState}
           updateData={updateData}
@@ -372,27 +449,29 @@ export const actionChangeStrokeColor = register<
 });
 
 export const actionChangeBackgroundColor = register<
-  Pick<AppState, "currentItemBackgroundColor" | "viewBackgroundColor">
+  Partial<AppState> & { color?: string }
 >({
   name: "changeBackgroundColor",
   label: "labels.changeBackground",
   trackEvent: false,
   perform: (elements, appState, value, app) => {
-    if (!value?.currentItemBackgroundColor) {
+    const { color, ...appStateUpdates } = value ?? {};
+    if (color === undefined) {
       return {
-        appState: {
-          ...appState,
-          ...value,
-        },
+        appState: { ...appState, ...appStateUpdates },
         captureUpdate: CaptureUpdateAction.EVENTUALLY,
       };
     }
+    const target = resolveColorTarget(appState, elements, "backgroundColor");
+    const elementsMap = arrayToMap(elements);
 
     let nextElements;
 
     const selectedElements = app.scene.getSelectedElements(appState);
     const shouldEnablePolygon =
-      !isTransparent(value.currentItemBackgroundColor) &&
+      !isTransparent(color) &&
+      // `every` is vacuously true with nothing selected (editing text)
+      selectedElements.length > 0 &&
       selectedElements.every(
         (el) => isLineElement(el) && canBecomePolygon(el.points),
       );
@@ -402,7 +481,7 @@ export const actionChangeBackgroundColor = register<
       nextElements = elements.map((el) => {
         if (selectedElementsMap.has(el.id) && isLineElement(el)) {
           return newElementWith(el, {
-            backgroundColor: value.currentItemBackgroundColor,
+            backgroundColor: color,
             ...toggleLinePolygonState(el, true),
           });
         }
@@ -410,22 +489,100 @@ export const actionChangeBackgroundColor = register<
       });
     } else {
       nextElements = changeProperty(elements, appState, (el) =>
-        newElementWith(el, {
-          backgroundColor: value.currentItemBackgroundColor,
-        }),
+        // a note's label passes the pick on to the note (below)
+        getColorTargetElement(el, "backgroundColor", elementsMap) === el
+          ? newElementWith(
+              el,
+              getColorUpdate(el, "backgroundColor", color, elementsMap),
+            )
+          : el,
       );
+      // editing a note's label (no selection): the label has no fill, the
+      // pick colors the note — text and background in one editing pass
+      const editingText =
+        appState.editingTextElement &&
+        elementsMap.get(appState.editingTextElement.id);
+      const editingTarget =
+        editingText &&
+        getColorTargetElement(editingText, "backgroundColor", elementsMap);
+      if (editingTarget && editingTarget !== editingText) {
+        nextElements = nextElements.map((el) =>
+          el.id === editingTarget.id
+            ? newElementWith(
+                el,
+                getColorUpdate(el, "backgroundColor", color, elementsMap),
+              )
+            : el,
+        );
+      }
     }
 
     return {
       elements: nextElements,
       appState: {
         ...appState,
-        ...value,
+        ...appStateUpdates,
+        ...getColorTargetAppStateUpdates(target, color),
       },
       captureUpdate: CaptureUpdateAction.IMMEDIATELY,
     };
   },
-  PanelComponent: ({ elements, appState, updateData, app, data }) => {
+  PanelComponent: ({ elements, appState, updateData, app }) => {
+    const { stylesPanelMode } = getStylesPanelInfo(app);
+    const target = resolveColorTarget(appState, elements, "backgroundColor");
+    // while editing a note's label the picker shows and sets the note's fill
+    const elementsMap = app.scene.getNonDeletedElementsMap();
+
+    return (
+      <>
+        {stylesPanelMode === "full" && (
+          <h3 aria-hidden="true">{t("labels.background")}</h3>
+        )}
+        <ColorPicker
+          topPicks={target.topPicks}
+          palette={target.palette}
+          customizableTopPicks={target.customizableTopPicks}
+          excludedColors={target.excludedColors}
+          type="elementBackground"
+          label={t("labels.background")}
+          color={getFormValue(
+            elements,
+            app,
+            (element) =>
+              getColorTargetElement(element, "backgroundColor", elementsMap)
+                .backgroundColor,
+            true,
+            (hasSelection) => (!hasSelection ? target.currentValue : null),
+          )}
+          onChange={(color) => updateData({ color })}
+          elements={elements}
+          appState={appState}
+          updateData={updateData}
+        />
+      </>
+    );
+  },
+});
+
+export const actionChangeBucketFillBackgroundColor = register<
+  Pick<AppState, "currentItemBackgroundColor">
+>({
+  name: "changeBucketFillBackgroundColor",
+  label: "labels.changeBackground",
+  trackEvent: false,
+  // the bucket fill tool has no element to mutate; it shares
+  // `currentItemBackgroundColor` but hides `transparent` (an invisible fill
+  // would be a no-op) and shows the effective fallback color instead
+  perform: (elements, appState, value) => {
+    return {
+      appState: {
+        ...appState,
+        ...value,
+      },
+      captureUpdate: CaptureUpdateAction.EVENTUALLY,
+    };
+  },
+  PanelComponent: ({ elements, appState, updateData, app }) => {
     const { stylesPanelMode } = getStylesPanelInfo(app);
 
     return (
@@ -434,17 +591,19 @@ export const actionChangeBackgroundColor = register<
           <h3 aria-hidden="true">{t("labels.background")}</h3>
         )}
         <ColorPicker
-          topPicks={DEFAULT_ELEMENT_BACKGROUND_PICKS}
+          topPicks={BUCKET_FILL_BACKGROUND_PICKS}
           palette={DEFAULT_ELEMENT_BACKGROUND_COLOR_PALETTE}
+          // hidden rather than removed from the palette so the remaining
+          // colors keep their usual hotkeys (w for white etc.)
+          excludedColors={[COLOR_PALETTE.transparent]}
+          // customized independently of the background picker's picks even
+          // though both drive `currentItemBackgroundColor` — the bucket
+          // strip's defaults and use case differ (no transparent)
+          customizableTopPicks="bucketFill"
           type="elementBackground"
           label={t("labels.background")}
-          color={getFormValue(
-            elements,
-            app,
-            (element) => element.backgroundColor,
-            true,
-            (hasSelection) =>
-              !hasSelection ? appState.currentItemBackgroundColor : null,
+          color={app.bucketFill.getBucketFillBackgroundColor(
+            appState.currentItemBackgroundColor,
           )}
           onChange={(color) =>
             updateData({ currentItemBackgroundColor: color })
@@ -472,9 +631,7 @@ export const actionChangeFillStyle = register<ExcalidrawElement["fillStyle"]>({
     );
     return {
       elements: changeProperty(elements, appState, (el) =>
-        newElementWith(el, {
-          fillStyle: value,
-        }),
+        hasFillStyle(el.type) ? newElementWith(el, { fillStyle: value }) : el,
       ),
       appState: { ...appState, currentItemFillStyle: value },
       captureUpdate: CaptureUpdateAction.IMMEDIATELY,
@@ -482,9 +639,12 @@ export const actionChangeFillStyle = register<ExcalidrawElement["fillStyle"]>({
   },
   PanelComponent: ({ elements, appState, updateData, app }) => {
     const selectedElements = getSelectedElements(elements, appState);
+    const selectedFillStyleElements = selectedElements.filter((element) =>
+      hasFillStyle(element.type),
+    );
     const allElementsZigZag =
-      selectedElements.length > 0 &&
-      selectedElements.every((el) => el.fillStyle === "zigzag");
+      selectedFillStyleElements.length > 0 &&
+      selectedFillStyleElements.every((el) => el.fillStyle === "zigzag");
 
     return (
       <fieldset>
@@ -519,7 +679,7 @@ export const actionChangeFillStyle = register<ExcalidrawElement["fillStyle"]>({
               elements,
               app,
               (element) => element.fillStyle,
-              (element) => element.hasOwnProperty("fillStyle"),
+              (element) => hasFillStyle(element.type),
               (hasSelection) =>
                 hasSelection ? null : appState.currentItemFillStyle,
             )}
@@ -527,7 +687,9 @@ export const actionChangeFillStyle = register<ExcalidrawElement["fillStyle"]>({
               const nextValue =
                 event.altKey &&
                 value === "hachure" &&
-                selectedElements.every((el) => el.fillStyle === "hachure")
+                selectedFillStyleElements.every(
+                  (el) => el.fillStyle === "hachure",
+                )
                   ? "zigzag"
                   : value;
 
@@ -540,20 +702,37 @@ export const actionChangeFillStyle = register<ExcalidrawElement["fillStyle"]>({
   },
 });
 
-export const actionChangeStrokeWidth = register<
-  ExcalidrawElement["strokeWidth"]
->({
+const getStrokeWidthKeyForElement = (
+  element: ExcalidrawElement,
+): StrokeWidthKey | null => {
+  return (
+    STROKE_WIDTH_KEYS.find(
+      (key) => getStrokeWidthByKey(element.type, key) === element.strokeWidth,
+    ) ?? null
+  );
+};
+
+const getStrokeWidthForElement = (
+  element: ExcalidrawElement,
+  strokeWidthKey: StrokeWidthKey,
+): ExcalidrawElement["strokeWidth"] => {
+  return getStrokeWidthByKey(element.type, strokeWidthKey);
+};
+
+export const actionChangeStrokeWidth = register<StrokeWidthKey>({
   name: "changeStrokeWidth",
   label: "labels.strokeWidth",
   trackEvent: false,
   perform: (elements, appState, value) => {
+    invariant(value, "actionChangeStrokeWidth: value must be defined");
+
     return {
       elements: changeProperty(elements, appState, (el) =>
         newElementWith(el, {
-          strokeWidth: value,
+          strokeWidth: getStrokeWidthForElement(el, value),
         }),
       ),
-      appState: { ...appState, currentItemStrokeWidth: value },
+      appState: { ...appState, currentItemStrokeWidthKey: value },
       captureUpdate: CaptureUpdateAction.IMMEDIATELY,
     };
   },
@@ -561,35 +740,35 @@ export const actionChangeStrokeWidth = register<
     <fieldset>
       <legend>{t("labels.strokeWidth")}</legend>
       <div className="buttonList">
-        <RadioSelection
+        <RadioSelection<StrokeWidthKey>
           group="stroke-width"
           options={[
             {
-              value: STROKE_WIDTH.thin,
+              value: "thin",
               text: t("labels.thin"),
               icon: StrokeWidthBaseIcon,
               testId: "strokeWidth-thin",
             },
             {
-              value: STROKE_WIDTH.bold,
-              text: t("labels.bold"),
+              value: "medium",
+              text: t("labels.medium"),
               icon: StrokeWidthBoldIcon,
-              testId: "strokeWidth-bold",
+              testId: "strokeWidth-medium",
             },
             {
-              value: STROKE_WIDTH.extraBold,
-              text: t("labels.extraBold"),
+              value: "bold",
+              text: t("labels.bold"),
               icon: StrokeWidthExtraBoldIcon,
-              testId: "strokeWidth-extraBold",
+              testId: "strokeWidth-bold",
             },
           ]}
           value={getFormValue(
             elements,
             app,
-            (element) => element.strokeWidth,
+            getStrokeWidthKeyForElement,
             (element) => element.hasOwnProperty("strokeWidth"),
             (hasSelection) =>
-              hasSelection ? null : appState.currentItemStrokeWidth,
+              hasSelection ? null : appState.currentItemStrokeWidthKey,
           )}
           onChange={(value) => updateData(value)}
         />
@@ -650,6 +829,87 @@ export const actionChangeSloppiness = register<ExcalidrawElement["roughness"]>({
       </div>
     </fieldset>
   ),
+});
+
+export const actionChangeFreedrawMode = register<StrokeVariability>({
+  name: "changeFreedrawMode",
+  label: "labels.pressure",
+  trackEvent: false,
+  perform: (elements, appState, value) => {
+    const variability = value || "constant";
+
+    return {
+      elements: changeProperty(elements, appState, (el) => {
+        if (el.type !== "freedraw") {
+          return el;
+        }
+        return newElementWith(el, {
+          strokeOptions: {
+            ...el.strokeOptions,
+            variability,
+          },
+        }) as ExcalidrawElement;
+      }),
+      appState: { ...appState, currentItemStrokeVariability: variability },
+      captureUpdate: CaptureUpdateAction.IMMEDIATELY,
+    };
+  },
+  PanelComponent: ({ elements, appState, updateData, app, data }) => {
+    const strokeVariability =
+      getFormValue(
+        elements,
+        app,
+        (element) =>
+          (element as ExcalidrawFreeDrawElement).strokeOptions?.variability,
+        (element) => element.type === "freedraw",
+        (hasSelection) =>
+          hasSelection ? null : appState.currentItemStrokeVariability,
+      ) ?? appState.currentItemStrokeVariability;
+
+    // in the compact UI the pressure setting is rendered as a single button
+    // that cycles between the two variability modes on click
+    if (data?.cycle) {
+      const isVariable = strokeVariability === "variable";
+      return (
+        <IconButton
+          type="button"
+          icon={
+            isVariable
+              ? strokeVariabilityVariableIcon
+              : strokeVariabilityConstantIcon
+          }
+          title={t("labels.pressure")}
+          aria-label={t("labels.pressure")}
+          onClick={() => updateData(isVariable ? "constant" : "variable")}
+        />
+      );
+    }
+
+    return (
+      <fieldset>
+        <legend>{t("labels.pressure")}</legend>
+        <div className="buttonList">
+          <RadioSelection<StrokeVariability>
+            group="strokeOptions.variability"
+            options={[
+              {
+                value: "constant",
+                text: t("labels.pressure_constant"),
+                icon: strokeVariabilityConstantIcon,
+              },
+              {
+                value: "variable",
+                text: t("labels.pressure_variable"),
+                icon: strokeVariabilityVariableIcon,
+              },
+            ]}
+            value={strokeVariability}
+            onChange={(value) => updateData(value)}
+          />
+        </div>
+      </fieldset>
+    );
+  },
 });
 
 export const actionChangeStrokeStyle = register<
@@ -726,9 +986,28 @@ export const actionChangeOpacity = register<ExcalidrawElement["opacity"]>({
       captureUpdate: CaptureUpdateAction.IMMEDIATELY,
     };
   },
-  PanelComponent: ({ app, updateData }) => (
-    <Range updateData={updateData} app={app} testId="opacity" />
-  ),
+  PanelComponent: ({ elements, appState, app, updateData }) => {
+    const opacity = getFormValue(
+      elements,
+      app,
+      (element) => element.opacity,
+      true,
+      (hasSelection) => (hasSelection ? null : appState.currentItemOpacity),
+    );
+
+    return (
+      <Range
+        label={t("labels.opacity")}
+        value={opacity ?? appState.currentItemOpacity}
+        hasCommonValue={opacity !== null}
+        onChange={updateData}
+        min={0}
+        max={100}
+        step={10}
+        testId="opacity"
+      />
+    );
+  },
 });
 
 export const actionChangeFontSize = register<ExcalidrawTextElement["fontSize"]>(
@@ -787,15 +1066,16 @@ export const actionChangeFontSize = register<ExcalidrawTextElement["fontSize"]>(
                 elements,
                 app,
                 (element) => {
+                  const elementsMap = app.scene.getNonDeletedElementsMap();
                   if (isTextElement(element)) {
-                    return element.fontSize;
+                    return getBaseFontSize(element, elementsMap);
                   }
                   const boundTextElement = getBoundTextElement(
                     element,
-                    app.scene.getNonDeletedElementsMap(),
+                    elementsMap,
                   );
                   if (boundTextElement) {
-                    return boundTextElement.fontSize;
+                    return getBaseFontSize(boundTextElement, elementsMap);
                   }
                   return null;
                 },
@@ -826,17 +1106,30 @@ export const actionChangeFontSize = register<ExcalidrawTextElement["fontSize"]>(
   },
 );
 
+const isSomeTextSelected = (
+  appState: Pick<AppState, "selectedElementIds">,
+  app: AppClassProperties,
+) =>
+  app.scene
+    .getSelectedElements({
+      selectedElementIds: appState.selectedElementIds,
+      includeBoundTextElement: true,
+    })
+    .some(isTextElement);
+
 export const actionDecreaseFontSize = register({
   name: "decreaseFontSize",
   label: "labels.decreaseFontSize",
   icon: fontSizeIcon,
   trackEvent: false,
+  predicate: (elements, appState, _, app) => isSomeTextSelected(appState, app),
   perform: (elements, appState, value, app) => {
     return changeFontSize(elements, appState, app, (element) =>
       Math.round(
         // get previous value before relative increase (doesn't work fully
         // due to rounding and float precision issues)
-        (1 / (1 + FONT_SIZE_RELATIVE_INCREASE_STEP)) * element.fontSize,
+        (1 / (1 + FONT_SIZE_RELATIVE_INCREASE_STEP)) *
+          getBaseFontSize(element, app.scene.getNonDeletedElementsMap()),
       ),
     );
   },
@@ -855,9 +1148,13 @@ export const actionIncreaseFontSize = register({
   label: "labels.increaseFontSize",
   icon: fontSizeIcon,
   trackEvent: false,
+  predicate: (elements, appState, _, app) => isSomeTextSelected(appState, app),
   perform: (elements, appState, value, app) => {
     return changeFontSize(elements, appState, app, (element) =>
-      Math.round(element.fontSize * (1 + FONT_SIZE_RELATIVE_INCREASE_STEP)),
+      Math.round(
+        getBaseFontSize(element, app.scene.getNonDeletedElementsMap()) *
+          (1 + FONT_SIZE_RELATIVE_INCREASE_STEP),
+      ),
     );
   },
   keyTest: (event) => {
@@ -873,7 +1170,10 @@ export const actionIncreaseFontSize = register({
 type ChangeFontFamilyData = Partial<
   Pick<
     AppState,
-    "openPopup" | "currentItemFontFamily" | "currentHoveredFontFamily"
+    | "openPopup"
+    | "currentItemFontFamily"
+    | "currentHoveredFontFamily"
+    | "fontTopPicks"
   >
 > & {
   /** cache of selected & editing elements populated on opened popup */
@@ -882,6 +1182,55 @@ type ChangeFontFamilyData = Partial<
   resetAll?: true;
   /** flag to reset all containers to their cached versions */
   resetContainers?: true;
+  /**
+   * re-snapshots the cache from the scene, once the elements have settled -
+   * called again after an async font load, whose redraw lands after the action.
+   *
+   * `activeHoveredFontFamily` is for callers knowing the hover state better
+   * than the (asynchronously committed) app state does.
+   */
+  refreshCache?: (activeHoveredFontFamily?: FontFamily | null) => void;
+};
+
+/**
+ * What a font preview changes: the font of a text, and the layout which
+ * follows from it - of the text, and of its container. See
+ * `redrawTextBoundingBox`; a sticky note also fits its label's font size and
+ * keeps a base height.
+ */
+const FONT_PREVIEW_GEOMETRY_KEYS = ["x", "y", "width", "height"] as const;
+const FONT_PREVIEW_CONTAINER_KEYS = [
+  ...FONT_PREVIEW_GEOMETRY_KEYS,
+  "baseHeight",
+] as const;
+const FONT_PREVIEW_FONT_KEYS = ["fontFamily", "lineHeight"] as const;
+const FONT_PREVIEW_TEXT_KEYS = [
+  ...FONT_PREVIEW_FONT_KEYS,
+  "text",
+  "fontSize",
+  "baseFontSize",
+  ...FONT_PREVIEW_GEOMETRY_KEYS,
+] as const;
+
+/**
+ * The cached values of the properties a font preview has changed. Taking a
+ * preview back restores these and nothing else: the rest of the element may
+ * have been changed meanwhile by someone else (a collaborator), for real.
+ */
+const getFontPreviewRevert = <T extends ExcalidrawElement>(
+  element: T,
+  cachedElement: ExcalidrawElement,
+  keys: readonly string[],
+) => {
+  const current = element as Record<string, unknown>;
+  const cached = cachedElement as Record<string, unknown>;
+  const update: Record<string, unknown> = {};
+  for (const key of keys) {
+    if (key in cached && current[key] !== cached[key]) {
+      update[key] = cached[key];
+    }
+  }
+  return Object.keys(update).length ? (update as ElementUpdate<T>) : null;
 };
 
 export const actionChangeFontFamily = register<{
@@ -892,34 +1241,88 @@ export const actionChangeFontFamily = register<{
   label: "labels.fontFamily",
   trackEvent: false,
   perform: (elements, appState, value, app) => {
-    const { cachedElements, resetAll, resetContainers, ...nextAppState } =
-      value as ChangeFontFamilyData;
+    const {
+      cachedElements,
+      resetAll,
+      resetContainers,
+      refreshCache,
+      ...nextAppState
+    } = value as ChangeFontFamilyData;
 
     if (resetAll) {
-      const nextElements = changeProperty(
-        elements,
-        appState,
-        (element) => {
-          const cachedElement = cachedElements?.get(element.id);
-          if (cachedElement) {
-            const newElement = newElementWith(element, {
-              ...cachedElement,
-            });
+      const resetAppState = { ...appState, ...nextAppState };
 
-            return newElement;
-          }
+      // Only a live preview has something to take back. Without one (the
+      // picker got opened and closed, or the hover was reverted already) the
+      // elements are left alone: whatever changed since they were cached
+      // wasn't ours, and a restore would also be a newer version of each
+      if (appState.currentHoveredFontFamily == null) {
+        return {
+          appState: resetAppState,
+          captureUpdate: CaptureUpdateAction.NEVER,
+        };
+      }
 
+      // a preview touches texts and their containers - whatever else is
+      // selected along with them (and so cached) isn't ours to restore
+      const containerIds = new Set<string>();
+      for (const cachedElement of cachedElements?.values() ?? []) {
+        if (isTextElement(cachedElement) && cachedElement.containerId) {
+          containerIds.add(cachedElement.containerId);
+        }
+      }
+
+      // By id, not selection - a click outside the picker may have cleared it.
+      // A deleted one stays so, i.e. when deleted by a collaborator meanwhile.
+      // What gets restored is a newer version, or collab never syncs it
+      const nextElements = elements.map((element) => {
+        const cachedElement = cachedElements?.get(element.id);
+        if (
+          !cachedElement ||
+          element.isDeleted ||
+          (!isTextElement(element) && !containerIds.has(element.id))
+        ) {
           return element;
-        },
-        true,
-      );
+        }
+
+        if (
+          isTextElement(element) &&
+          isTextElement(cachedElement) &&
+          element.originalText !== cachedElement.originalText
+        ) {
+          // edited during the preview: the cached wrapping and geometry are
+          // another text's, so only the font goes back, and it's laid out anew
+          const update = getFontPreviewRevert(
+            element,
+            cachedElement,
+            FONT_PREVIEW_FONT_KEYS,
+          );
+          if (!update) {
+            return element;
+          }
+          const nextElement = newElementWith(element, update);
+          redrawTextBoundingBox(
+            nextElement,
+            app.scene.getContainerElement(element),
+            app.scene,
+            app.renderEnvironment,
+          );
+          return nextElement;
+        }
+
+        const update = getFontPreviewRevert(
+          element,
+          cachedElement,
+          isTextElement(element)
+            ? FONT_PREVIEW_TEXT_KEYS
+            : FONT_PREVIEW_CONTAINER_KEYS,
+        );
+        return update ? newElementWith(element, update) : element;
+      });
 
       return {
         elements: nextElements,
-        appState: {
-          ...appState,
-          ...nextAppState,
-        },
+        appState: resetAppState,
         captureUpdate: CaptureUpdateAction.NEVER,
       };
     }
@@ -930,7 +1333,7 @@ export const actionChangeFontFamily = register<{
 
     let nextCaptureUpdateAction: CaptureUpdateActionType =
       CaptureUpdateAction.EVENTUALLY;
-    let nextFontFamily: FontFamilyValues | undefined;
+    let nextFontFamily: FontFamily | undefined;
     let skipOnHoverRender = false;
 
     if (currentItemFontFamily) {
@@ -982,19 +1385,21 @@ export const actionChangeFontFamily = register<{
       let uniqueChars = new Set<string>();
       let skipFontFaceCheck = false;
 
-      const fontsCache = Array.from(Fonts.loadedFontsCache.values());
-      const fontFamily = Object.entries(FONT_FAMILY).find(
-        ([_, value]) => value === nextFontFamily,
-      )?.[0];
-
-      // skip `document.font.check` check on hover, if at least one font family has loaded as it's super slow (could result in slightly different bbox, which is fine)
+      // skip `document.fonts.check` on hover, if at least one font face of the
+      // family has loaded, as it's super slow (could result in slightly
+      // different bbox, which is fine)
       if (
         currentHoveredFontFamily &&
-        fontFamily &&
-        fontsCache.some((sig) => sig.startsWith(fontFamily))
+        app.fonts.instance.isFamilyLoaded(nextFontFamily)
       ) {
         skipFontFaceCheck = true;
       }
+
+      // a custom family only has metrics once resolved - substituting the
+      // fallback's line height would bake a wrong value in permanently, so
+      // it's converged once the family is in (`repairTextOnFontLoad` below)
+      const hasFontMetrics =
+        !nextFontFamily || isFontMetadataAvailable(nextFontFamily);
 
       // following causes re-render so make sure we changed the family
       // otherwise it could cause unexpected issues, such as preventing opening the popover when in wysiwyg
@@ -1012,18 +1417,29 @@ export const actionChangeFontFamily = register<{
                 oldElement,
                 {
                   fontFamily: nextFontFamily,
-                  lineHeight: getLineHeight(nextFontFamily!),
+                  ...(hasFontMetrics
+                    ? { lineHeight: getLineHeight(nextFontFamily!) }
+                    : null),
                 },
               );
 
-              const cachedContainer =
-                cachedElements?.get(oldElement.containerId || "") || {};
+              const cachedContainer = cachedElements?.get(
+                oldElement.containerId || "",
+              );
 
               const container = app.scene.getContainerElement(oldElement);
 
               if (resetContainers && container && cachedContainer) {
-                // reset the container back to it's cached version
-                app.scene.mutateElement(container, { ...cachedContainer });
+                // back to the size it had before the previews, so that it
+                // doesn't keep the largest one's
+                const update = getFontPreviewRevert(
+                  container,
+                  cachedContainer,
+                  FONT_PREVIEW_CONTAINER_KEYS,
+                );
+                if (update) {
+                  app.scene.mutateElement(container, update);
+                }
               }
 
               if (!skipFontFaceCheck) {
@@ -1044,41 +1460,121 @@ export const actionChangeFontFamily = register<{
         ),
       });
 
+      if (!hasFontMetrics) {
+        // switched before the family resolved - the line height and the
+        // dimensions come out right only once it has
+        app.fonts.repairTextOnFontLoad(
+          Array.from(elementContainerMapping.keys()),
+        );
+      }
+
       // size is irrelevant, but necessary
       const fontString = `10px ${getFontFamilyString({
         fontFamily: nextFontFamily,
       })}`;
-      const chars = Array.from(uniqueChars.values()).join();
+      // a family committed with no text selected still needs loading - an
+      // empty string makes `check` pass vacuously, so probe with a glyph
+      const chars = Array.from(uniqueChars.values()).join() || " ";
+      const fontFaceSet = (app.props.ownerDocument ?? document).fonts;
 
-      if (skipFontFaceCheck || window.document.fonts.check(fontString, chars)) {
+      if (!currentHoveredFontFamily) {
+        // picking a font again is how one whose file failed to download is
+        // retried - its faces would fail the load below for good otherwise
+        app.fonts.instance.retryFailedFontFaces(nextFontFamily);
+      }
+
+      // WARN: `check()` can only be trusted when it says "unloaded" - Chrome
+      // reports any family whose name matches an *installed* system font as
+      // loaded, even with its web faces unloaded (i.e. anyone with Excalifont
+      // installed). A pass still gets the synchronous redraw below, but the
+      // faces get loaded regardless, repairing it if `check()` was wrong
+      const isLoaded =
+        skipFontFaceCheck || fontFaceSet.check(fontString, chars);
+      const loadedFacesBefore =
+        isLoaded && !skipFontFaceCheck
+          ? new Set(
+              Array.from(fontFaceSet).filter(
+                (fontFace) => fontFace.status === "loaded",
+              ),
+            )
+          : null;
+
+      if (isLoaded) {
         // we either skip the check (have at least one font face loaded) or do the check and find out all the font faces have loaded
         for (const [element, container] of elementContainerMapping) {
           // trigger synchronous redraw
-          redrawTextBoundingBox(element, container, app.scene);
+          redrawTextBoundingBox(
+            element,
+            container,
+            app.scene,
+            app.renderEnvironment,
+          );
         }
-      } else {
-        // otherwise try to load all font faces for the given chars and redraw elements once our font faces loaded
-        window.document.fonts.load(fontString, chars).then((fontFaces) => {
-          for (const [element, container] of elementContainerMapping) {
-            // use latest element state to ensure we don't have closure over an old instance in order to avoid possible race conditions (i.e. font faces load out-of-order while rapidly switching fonts)
-            const latestElement = app.scene.getElement(element.id);
-            const latestContainer = container
-              ? app.scene.getElement(container.id)
-              : null;
+      }
 
-            if (latestElement) {
-              // trigger async redraw
-              redrawTextBoundingBox(
-                latestElement as ExcalidrawTextElement,
-                latestContainer,
-                app.scene,
-              );
+      if (!skipFontFaceCheck) {
+        // load all font faces for the given chars and redraw elements once our font faces loaded
+        fontFaceSet
+          .load(fontString, chars)
+          .then((fontFaces) => {
+            // `check()` was right - the synchronous redraw above measured
+            // with the real faces already
+            if (
+              loadedFacesBefore &&
+              fontFaces.every((fontFace) => loadedFacesBefore.has(fontFace))
+            ) {
+              return;
             }
-          }
 
-          // trigger update once we've mutated all the elements, which also updates our cache
-          app.fonts.onLoaded(fontFaces);
-        });
+            if (elementContainerMapping.size) {
+              const redraw = () => {
+                for (const [element, container] of elementContainerMapping) {
+                  // use latest element state to ensure we don't have closure over an old instance in order to avoid possible race conditions (i.e. font faces load out-of-order while rapidly switching fonts)
+                  const latestElement = app.scene.getElement(element.id);
+                  const latestContainer = container
+                    ? app.scene.getElement(container.id)
+                    : null;
+
+                  if (
+                    latestElement &&
+                    isTextElement(latestElement) &&
+                    latestElement.fontFamily === nextFontFamily
+                  ) {
+                    // trigger async redraw
+                    redrawTextBoundingBox(
+                      latestElement,
+                      latestContainer,
+                      app.scene,
+                      app.renderEnvironment,
+                    );
+                  }
+                }
+              };
+
+              if (app.state.currentHoveredFontFamily != null) {
+                // Still a preview: laid out again as part of it, uncaptured
+                // like the hover which made it. As a repair it would wait
+                // for the hover to end (see `AppFonts.isGestureInFlight`),
+                // the preview keeping the fallback font's layout meanwhile
+                redraw();
+              } else {
+                app.fonts.instance.runSceneRepair(redraw);
+              }
+            }
+
+            // trigger update once we've mutated all the elements, which also updates our cache
+            app.fonts.instance.onLoaded(fontFaces);
+
+            // the redraw above happened after the action was applied, so the cache
+            // still holds the pre-redraw (fallback font) dimensions - re-snapshot it
+            refreshCache?.();
+          })
+          .catch((error) => {
+            // `load` rejects when any matched face fails to fetch - routine
+            // for custom families on host-resolver URLs, and it must not
+            // escape into the host page as an unhandled rejection
+            console.error(`Failed to load font "${fontString}"`, error);
+          });
       }
     }
 
@@ -1086,11 +1582,49 @@ export const actionChangeFontFamily = register<{
   },
   PanelComponent: ({ elements, appState, app, updateData }) => {
     const cachedElementsRef = useRef<ElementsMap>(new Map());
-    const prevSelectedFontFamilyRef = useRef<number | null>(null);
+    const prevSelectedFontFamilyRef = useRef<FontFamily | null>(null);
     // relying on state batching as multiple `FontPicker` handlers could be called in rapid succession and we want to combine them
     const [batchedData, setBatchedData] = useState<ChangeFontFamilyData>({});
     const isUnmounted = useRef(true);
-    const { stylesPanelMode, isCompact } = getStylesPanelInfo(app);
+    const pendingRefreshRef = useRef(false);
+    /** a hover preview is applied to the scene, and not taken back yet */
+    const isPreviewAppliedRef = useRef(false);
+    const { stylesPanelMode } = getStylesPanelInfo(app);
+
+    const refreshCachedElements = useCallback(
+      (activeHoveredFontFamily?: FontFamily | null) => {
+        if (isUnmounted.current) {
+          return;
+        }
+
+        // a live hover mutation must not leak into the snapshot: a font load
+        // settling mid-preview would make the later hover-leave reset
+        // "restore" the merely-hovered family permanently. Defer to the
+        // batched-data effect below, which runs once the hover clears.
+        // Committed app state lags the action by a React batch, so it's only
+        // a fallback for callers not passing the hover state
+        const hovered =
+          activeHoveredFontFamily !== undefined
+            ? activeHoveredFontFamily
+            : app.state.currentHoveredFontFamily;
+        if (hovered != null) {
+          pendingRefreshRef.current = true;
+          return;
+        }
+
+        for (const id of cachedElementsRef.current.keys()) {
+          const element = app.scene.getElement(id);
+          if (element) {
+            cachedElementsRef.current.set(
+              id,
+              newElementWith(element, {}, true),
+            );
+          }
+        }
+        // eslint-disable-next-line react-hooks/exhaustive-deps
+      },
+      [app],
+    );
 
     const selectedFontFamily = useMemo(() => {
       const getFontFamily = (
@@ -1119,6 +1653,10 @@ export const actionChangeFontFamily = register<{
               : appState.currentItemFontFamily || DEFAULT_FONT_FAMILY,
         );
 
+      if (batchedData.currentItemFontFamily) {
+        return batchedData.currentItemFontFamily;
+      }
+
       // popup opened, use cached elements
       if (
         batchedData.openPopup === "fontFamily" &&
@@ -1137,7 +1675,13 @@ export const actionChangeFontFamily = register<{
 
       // popup props are not in sync, hence we are in the middle of an update, so keeping the previous value we've had
       return prevSelectedFontFamilyRef.current;
-    }, [batchedData.openPopup, appState, elements, app]);
+    }, [
+      batchedData.openPopup,
+      batchedData.currentItemFontFamily,
+      appState,
+      elements,
+      app,
+    ]);
 
     useEffect(() => {
       prevSelectedFontFamilyRef.current = selectedFontFamily;
@@ -1145,7 +1689,63 @@ export const actionChangeFontFamily = register<{
 
     useEffect(() => {
       if (Object.keys(batchedData).length) {
-        updateData(batchedData);
+        let data = batchedData;
+        if (batchedData.resetAll || batchedData.currentItemFontFamily) {
+          isPreviewAppliedRef.current = false;
+        } else if (
+          batchedData.currentHoveredFontFamily &&
+          !isPreviewAppliedRef.current
+        ) {
+          // A preview starts here. What it's taken back to is the scene as
+          // it is now, not as it was when the picker opened - it may have
+          // been open for a while, with collaborators at work
+          isPreviewAppliedRef.current = true;
+          refreshCachedElements(null);
+          data = {
+            ...batchedData,
+            cachedElements: new Map(cachedElementsRef.current),
+          };
+        }
+        updateData(data);
+        // the async font load path re-runs this from within the action once it
+        // settles. Hover is passed explicitly - committed app state still
+        // holds the pre-action value here
+        batchedData.refreshCache?.(
+          batchedData.currentHoveredFontFamily ?? null,
+        );
+
+        // a refresh deferred while a hover preview was live (see
+        // `refreshCachedElements`) runs now that it cleared: the hover-leave
+        // reset just restored pre-load geometry, so redraw with the (by now
+        // loaded) faces first, then re-snapshot
+        if (
+          pendingRefreshRef.current &&
+          batchedData.currentHoveredFontFamily === null
+        ) {
+          pendingRefreshRef.current = false;
+
+          if (cachedElementsRef.current.size) {
+            // keep the repair out of the next action's undo delta. NOT via
+            // `runSceneRepair`: a hover-clear can't coincide with a gesture,
+            // and the re-snapshot below must follow synchronously
+            app.fonts.instance.onBeforeSceneMutation();
+
+            for (const id of cachedElementsRef.current.keys()) {
+              const element = app.scene.getElement(id);
+              if (element && isTextElement(element)) {
+                redrawTextBoundingBox(
+                  element,
+                  app.scene.getContainerElement(element),
+                  app.scene,
+                  app.renderEnvironment,
+                );
+              }
+            }
+          }
+
+          refreshCachedElements(null);
+        }
+
         // reset the data after we've used the data
         setBatchedData({});
       }
@@ -1161,30 +1761,64 @@ export const actionChangeFontFamily = register<{
       };
     }, []);
 
+    const getResetData = (): ChangeFontFamilyData => ({
+      currentHoveredFontFamily: null,
+      cachedElements: new Map(cachedElementsRef.current),
+      resetAll: true,
+    });
+
+    const updateDataRef = useRef(updateData);
+    updateDataRef.current = updateData;
+    const isOpened = appState.openPopup === "fontFamily";
+
+    // the cache lives while the popup is open - `onPopupChange(false)` also
+    // fires when it stays open (i.e. StrictMode, compact mode refocusing the
+    // editor). A close from outside the picker may unmount us before batched
+    // data applies, so revert a live preview right away
+    useEffect(() => {
+      if (!isOpened) {
+        return;
+      }
+      const cachedElements = cachedElementsRef.current;
+      return () => {
+        isPreviewAppliedRef.current = false;
+        if (cachedElements.size && app.state.currentHoveredFontFamily) {
+          updateDataRef.current(getResetData());
+          // a batched reset would only repeat this
+          setBatchedData({});
+        }
+        cachedElements.clear();
+      };
+      // eslint-disable-next-line react-hooks/exhaustive-deps
+    }, [isOpened, app]);
+
     return (
       <>
         {stylesPanelMode === "full" && (
           <legend>{t("labels.fontFamily")}</legend>
         )}
         <FontPicker
-          isOpened={appState.openPopup === "fontFamily"}
+          isOpened={isOpened}
           selectedFontFamily={selectedFontFamily}
           hoveredFontFamily={appState.currentHoveredFontFamily}
+          topPicks={appState.fontTopPicks}
           compactMode={stylesPanelMode !== "full"}
-          onSelect={(fontFamily) => {
-            withCaretPositionPreservation(
-              () => {
-                setBatchedData({
-                  openPopup: null,
-                  currentHoveredFontFamily: null,
-                  currentItemFontFamily: fontFamily,
-                });
-                // defensive clear so immediate close won't abuse the cached elements
-                cachedElementsRef.current.clear();
-              },
-              isCompact,
-              !!appState.editingTextElement,
-            );
+          onTopPicksChange={(fontTopPicks) => updateData({ fontTopPicks })}
+          onSelect={(fontFamily, { keepOpen } = {}) => {
+            // caret preservation is owned by the picker (`useFontResolution`'s
+            // `select`) - wrapping again here would schedule a competing
+            // restore
+            setBatchedData({
+              openPopup: keepOpen ? "fontFamily" : null,
+              currentHoveredFontFamily: null,
+              currentItemFontFamily: fontFamily,
+              refreshCache: keepOpen ? refreshCachedElements : undefined,
+            });
+
+            if (!keepOpen) {
+              // defensive clear so immediate close won't abuse the cached elements
+              cachedElementsRef.current.clear();
+            }
           }}
           onHover={(fontFamily) => {
             setBatchedData({
@@ -1194,18 +1828,18 @@ export const actionChangeFontFamily = register<{
             });
           }}
           onLeave={() => {
-            setBatchedData({
-              currentHoveredFontFamily: null,
-              cachedElements: new Map(cachedElementsRef.current),
-              resetAll: true,
-            });
+            setBatchedData(getResetData());
           }}
           onPopupChange={(open) => {
+            // WARN: read state through the stable `app` handle, never the
+            // render-scoped `appState`/`elements` props - `FontPicker`'s memo
+            // skips re-renders, so this closure may be from an older render
+            // than the state it must act on
             if (open) {
               // open, populate the cache from scratch
               cachedElementsRef.current.clear();
 
-              const { editingTextElement } = appState;
+              const { editingTextElement } = app.state;
 
               // still check type to be safe
               if (editingTextElement?.type === "text") {
@@ -1225,8 +1859,8 @@ export const actionChangeFontFamily = register<{
                 );
               } else {
                 const selectedElements = getSelectedElements(
-                  elements,
-                  appState,
+                  app.scene.getNonDeletedElements(),
+                  app.state,
                   {
                     includeBoundTextElement: true,
                   },
@@ -1240,25 +1874,19 @@ export const actionChangeFontFamily = register<{
                 }
               }
 
-              setBatchedData({
-                ...batchedData,
+              setBatchedData((data) => ({
+                ...data,
                 openPopup: "fontFamily",
-              });
+              }));
             } else {
-              const fontFamilyData = {
-                currentHoveredFontFamily: null,
-                cachedElements: new Map(cachedElementsRef.current),
-                resetAll: true,
-              } as ChangeFontFamilyData;
-
-              setBatchedData({
-                ...fontFamilyData,
-              });
-              cachedElementsRef.current.clear();
+              setBatchedData(getResetData());
 
               // Refocus text editor when font picker closes if we were editing text
-              if (isCompact && appState.editingTextElement) {
-                restoreCaretPosition(null); // Just refocus without saved position
+              if (
+                getStylesPanelInfo(app).isCompact &&
+                app.state.editingTextElement
+              ) {
+                restoreCaretPosition(null, app.ownerDocument); // Just refocus without saved position
               }
             }
           }}
@@ -1287,6 +1915,7 @@ export const actionChangeTextAlign = register<TextAlign>({
               newElement,
               app.scene.getContainerElement(oldElement),
               app.scene,
+              app.renderEnvironment,
             );
             return newElement;
           }
@@ -1389,6 +2018,7 @@ export const actionChangeVerticalAlign = register<VerticalAlign>({
               newElement,
               app.scene.getContainerElement(oldElement),
               app.scene,
+              app.renderEnvironment,
             );
             return newElement;
           }
@@ -1480,7 +2110,7 @@ export const actionChangeRoundness = register<"sharp" | "round">({
           return el;
         }
 
-        return newElementWith(el, {
+        const nextElement = newElementWith(el, {
           roundness:
             value === "round"
               ? {
@@ -1490,6 +2120,8 @@ export const actionChangeRoundness = register<"sharp" | "round">({
                 }
               : null,
         });
+
+        return nextElement;
       }),
       appState: {
         ...appState,
@@ -1550,80 +2182,117 @@ export const actionChangeRoundness = register<"sharp" | "round">({
 });
 
 const getArrowheadOptions = (flip: boolean) => {
-  return [
-    {
-      value: null,
-      text: t("labels.arrowhead_none"),
-      keyBinding: "q",
-      icon: ArrowheadNoneIcon,
-    },
-    {
-      value: "arrow",
-      text: t("labels.arrowhead_arrow"),
-      keyBinding: "w",
-      icon: <ArrowheadArrowIcon flip={flip} />,
-    },
-    {
-      value: "triangle",
-      text: t("labels.arrowhead_triangle"),
-      icon: <ArrowheadTriangleIcon flip={flip} />,
-      keyBinding: "e",
-    },
-    {
-      value: "triangle_outline",
-      text: t("labels.arrowhead_triangle_outline"),
-      icon: <ArrowheadTriangleOutlineIcon flip={flip} />,
-      keyBinding: "r",
-    },
-    {
-      value: "circle",
-      text: t("labels.arrowhead_circle"),
-      keyBinding: "a",
-      icon: <ArrowheadCircleIcon flip={flip} />,
-    },
-    {
-      value: "circle_outline",
-      text: t("labels.arrowhead_circle_outline"),
-      keyBinding: "s",
-      icon: <ArrowheadCircleOutlineIcon flip={flip} />,
-    },
-    {
-      value: "diamond",
-      text: t("labels.arrowhead_diamond"),
-      icon: <ArrowheadDiamondIcon flip={flip} />,
-      keyBinding: "d",
-    },
-    {
-      value: "diamond_outline",
-      text: t("labels.arrowhead_diamond_outline"),
-      icon: <ArrowheadDiamondOutlineIcon flip={flip} />,
-      keyBinding: "f",
-    },
-    {
-      value: "bar",
-      text: t("labels.arrowhead_bar"),
-      keyBinding: "z",
-      icon: <ArrowheadBarIcon flip={flip} />,
-    },
-    {
-      value: "crowfoot_one",
-      text: t("labels.arrowhead_crowfoot_one"),
-      icon: <ArrowheadCrowfootOneIcon flip={flip} />,
-      keyBinding: "x",
-    },
-    {
-      value: "crowfoot_many",
-      text: t("labels.arrowhead_crowfoot_many"),
-      icon: <ArrowheadCrowfootIcon flip={flip} />,
-      keyBinding: "c",
-    },
-    {
-      value: "crowfoot_one_or_many",
-      text: t("labels.arrowhead_crowfoot_one_or_many"),
-      icon: <ArrowheadCrowfootOneOrManyIcon flip={flip} />,
-      keyBinding: "v",
-    },
-  ] as const;
+  return {
+    visibleSections: [
+      {
+        name: "default",
+        options: [
+          {
+            value: null,
+            text: t("labels.arrowhead_none"),
+            keyBinding: "q",
+            icon: <ArrowheadNoneIcon flip={flip} />,
+          },
+          {
+            value: "arrow",
+            text: t("labels.arrowhead_arrow"),
+            keyBinding: "w",
+            icon: <ArrowheadArrowIcon flip={flip} />,
+          },
+          {
+            value: "triangle",
+            text: t("labels.arrowhead_triangle"),
+            icon: <ArrowheadTriangleIcon flip={flip} />,
+            keyBinding: "e",
+          },
+          {
+            value: "triangle_outline",
+            text: t("labels.arrowhead_triangle_outline"),
+            icon: <ArrowheadTriangleOutlineIcon flip={flip} />,
+            keyBinding: "r",
+          },
+        ],
+      },
+    ],
+    hiddenSections: [
+      {
+        name: "default",
+        options: [
+          {
+            value: "circle",
+            text: t("labels.arrowhead_circle"),
+            keyBinding: "a",
+            icon: <ArrowheadCircleIcon flip={flip} />,
+          },
+          {
+            value: "circle_outline",
+            text: t("labels.arrowhead_circle_outline"),
+            keyBinding: "s",
+            icon: <ArrowheadCircleOutlineIcon flip={flip} />,
+          },
+          {
+            value: "diamond",
+            text: t("labels.arrowhead_diamond"),
+            icon: <ArrowheadDiamondIcon flip={flip} />,
+            keyBinding: "d",
+          },
+          {
+            value: "diamond_outline",
+            text: t("labels.arrowhead_diamond_outline"),
+            icon: <ArrowheadDiamondOutlineIcon flip={flip} />,
+            keyBinding: "f",
+          },
+          {
+            value: "bar",
+            text: t("labels.arrowhead_bar"),
+            keyBinding: "z",
+            icon: <ArrowheadBarIcon flip={flip} />,
+          },
+        ],
+      },
+      {
+        name: t("labels.cardinality"),
+        options: [
+          {
+            value: "cardinality_one",
+            text: t("labels.arrowhead_cardinality_one"),
+            icon: <ArrowheadCardinalityOneIcon flip={flip} />,
+            keyBinding: "x",
+          },
+          {
+            value: "cardinality_many",
+            text: t("labels.arrowhead_cardinality_many"),
+            icon: <ArrowheadCardinalityManyIcon flip={flip} />,
+            keyBinding: "c",
+          },
+          {
+            value: "cardinality_one_or_many",
+            text: t("labels.arrowhead_cardinality_one_or_many"),
+            icon: <ArrowheadCardinalityOneOrManyIcon flip={flip} />,
+            keyBinding: "v",
+          },
+          {
+            value: "cardinality_exactly_one",
+            text: t("labels.arrowhead_cardinality_exactly_one"),
+            icon: <ArrowheadCardinalityExactlyOneIcon flip={flip} />,
+            keyBinding: null,
+          },
+          {
+            value: "cardinality_zero_or_one",
+            text: t("labels.arrowhead_cardinality_zero_or_one"),
+            icon: <ArrowheadCardinalityZeroOrOneIcon flip={flip} />,
+            keyBinding: null,
+          },
+          {
+            value: "cardinality_zero_or_many",
+            text: t("labels.arrowhead_cardinality_zero_or_many"),
+            icon: <ArrowheadCardinalityZeroOrManyIcon flip={flip} />,
+            keyBinding: null,
+          },
+        ],
+      },
+    ],
+  } as const;
 };
 
 export const actionChangeArrowhead = register<{
@@ -1633,7 +2302,7 @@ export const actionChangeArrowhead = register<{
   name: "changeArrowhead",
   label: "Change arrowheads",
   trackEvent: false,
-  perform: (elements, appState, value) => {
+  perform: (elements, appState, value, app) => {
     invariant(value, "actionChangeArrowhead: value must be defined");
 
     return {
@@ -1641,17 +2310,21 @@ export const actionChangeArrowhead = register<{
         if (isLinearElement(el)) {
           const { position, type } = value;
 
-          if (position === "start") {
-            const element: ExcalidrawLinearElement = newElementWith(el, {
-              startArrowhead: type,
-            });
-            return element;
-          } else if (position === "end") {
-            const element: ExcalidrawLinearElement = newElementWith(el, {
-              endArrowhead: type,
-            });
-            return element;
-          }
+          const element: ExcalidrawLinearElement = newElementWith(
+            el,
+            position === "start"
+              ? { startArrowhead: type }
+              : { endArrowhead: type },
+          );
+          return isElbowArrow(element)
+            ? newElementWith(
+                element,
+                updateElbowArrowRoute(
+                  element,
+                  app.scene.getNonDeletedElementsMap(),
+                ),
+              )
+            : element;
         }
 
         return el;
@@ -1667,45 +2340,52 @@ export const actionChangeArrowhead = register<{
   },
   PanelComponent: ({ elements, appState, updateData, app }) => {
     const isRTL = getLanguage().rtl;
+    const startArrowheadOptions = useMemo(
+      () => getArrowheadOptions(!isRTL),
+      [isRTL],
+    );
+    const endArrowheadOptions = useMemo(
+      () => getArrowheadOptions(!!isRTL),
+      [isRTL],
+    );
 
     return (
       <fieldset>
         <legend>{t("labels.arrowheads")}</legend>
         <div className="iconSelectList buttonList">
           <IconPicker
+            visibleSections={startArrowheadOptions.visibleSections}
+            hiddenSections={startArrowheadOptions.hiddenSections}
             label="arrowhead_start"
-            options={getArrowheadOptions(!isRTL)}
             value={getFormValue<Arrowhead | null>(
               elements,
               app,
               (element) =>
                 isLinearElement(element) && canHaveArrowheads(element.type)
-                  ? element.startArrowhead
+                  ? getArrowheadForPicker(element.startArrowhead)
                   : appState.currentItemStartArrowhead,
               true,
               (hasSelection) =>
                 hasSelection ? null : appState.currentItemStartArrowhead,
             )}
             onChange={(value) => updateData({ position: "start", type: value })}
-            numberOfOptionsToAlwaysShow={4}
           />
           <IconPicker
+            visibleSections={endArrowheadOptions.visibleSections}
+            hiddenSections={endArrowheadOptions.hiddenSections}
             label="arrowhead_end"
-            group="arrowheads"
-            options={getArrowheadOptions(!!isRTL)}
             value={getFormValue<Arrowhead | null>(
               elements,
               app,
               (element) =>
                 isLinearElement(element) && canHaveArrowheads(element.type)
-                  ? element.endArrowhead
+                  ? getArrowheadForPicker(element.endArrowhead)
                   : appState.currentItemEndArrowhead,
               true,
               (hasSelection) =>
                 hasSelection ? null : appState.currentItemEndArrowhead,
             )}
             onChange={(value) => updateData({ position: "end", type: value })}
-            numberOfOptionsToAlwaysShow={4}
           />
         </div>
       </fieldset>
@@ -1820,32 +2500,41 @@ export const actionChangeArrowType = register<keyof typeof ARROW_TYPE>({
             newElement.endBinding.elementId,
           ) as ExcalidrawBindableElement);
 
-        const startBinding =
-          startElement && newElement.startBinding
-            ? {
-                // @ts-ignore TS cannot discern check above
-                ...newElement.startBinding!,
-                ...calculateFixedPointForElbowArrowBinding(
-                  newElement,
-                  startElement,
-                  "start",
-                  elementsMap,
-                ),
-              }
+        // Inside bound ends keep their anchor within the element, only
+        // orbiting ends are snapped to the outline
+        const toElbowBinding = (
+          arrow: NonDeleted<ExcalidrawElbowArrowElement>,
+          binding: FixedPointBinding | null,
+          bindable: ExcalidrawBindableElement | null | undefined,
+          startOrEnd: "start" | "end",
+        ): FixedPointBinding | null =>
+          bindable && binding
+            ? binding.mode === "inside"
+              ? binding
+              : {
+                  ...binding,
+                  ...calculateFixedPointForElbowArrowBinding(
+                    arrow,
+                    bindable,
+                    startOrEnd,
+                    elementsMap,
+                    appState.zoom,
+                    appState.isBindingEnabled,
+                  ),
+                }
             : null;
-        const endBinding =
-          endElement && newElement.endBinding
-            ? {
-                // @ts-ignore TS cannot discern check above
-                ...newElement.endBinding,
-                ...calculateFixedPointForElbowArrowBinding(
-                  newElement,
-                  endElement,
-                  "end",
-                  elementsMap,
-                ),
-              }
-            : null;
+        const startBinding = toElbowBinding(
+          newElement,
+          newElement.startBinding,
+          startElement,
+          "start",
+        );
+        const endBinding = toElbowBinding(
+          newElement,
+          newElement.endBinding,
+          endElement,
+          "end",
+        );
 
         newElement = {
           ...newElement,
@@ -1860,34 +2549,36 @@ export const actionChangeArrowType = register<keyof typeof ARROW_TYPE>({
             endBinding,
             fixedSegments: null,
           }),
-        };
+        } as typeof newElement;
       } else {
         const elementsMap = app.scene.getNonDeletedElementsMap();
         if (newElement.startBinding) {
           const startElement = elementsMap.get(
             newElement.startBinding.elementId,
-          ) as ExcalidrawBindableElement;
+          ) as NonDeleted<ExcalidrawBindableElement>;
           if (startElement) {
             bindBindingElement(
               newElement,
               startElement,
-              appState.bindMode === "inside" ? "inside" : "orbit",
+              newElement.startBinding.mode,
               "start",
               app.scene,
+              appState.zoom,
             );
           }
         }
         if (newElement.endBinding) {
           const endElement = elementsMap.get(
             newElement.endBinding.elementId,
-          ) as ExcalidrawBindableElement;
+          ) as NonDeleted<ExcalidrawBindableElement>;
           if (endElement) {
             bindBindingElement(
               newElement,
               endElement,
-              appState.bindMode === "inside" ? "inside" : "orbit",
+              newElement.endBinding.mode,
               "end",
               app.scene,
+              appState.zoom,
             );
           }
         }
@@ -1908,7 +2599,7 @@ export const actionChangeArrowType = register<keyof typeof ARROW_TYPE>({
       const selected = newElements.find((el) => el.id === selectedId);
       if (selected) {
         newState.selectedLinearElement = new LinearElementEditor(
-          selected as ExcalidrawLinearElement,
+          selected as NonDeleted<ExcalidrawLinearElement>,
           arrayToMap(elements),
         );
       }

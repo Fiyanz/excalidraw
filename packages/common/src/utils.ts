@@ -1,26 +1,21 @@
 import { average } from "@excalidraw/math";
 
-import type { FontFamilyValues, FontString } from "@excalidraw/element/types";
-
-import type {
-  ActiveTool,
-  AppState,
-  ToolType,
-  UnsubscribeCallback,
-  Zoom,
-} from "@excalidraw/excalidraw/types";
+import type { GlobalCoord } from "@excalidraw/math";
 
 import {
   DEFAULT_VERSION,
   ENV,
   FONT_FAMILY,
   getFontFamilyFallbacks,
+  getCustomFontCSSFamily,
+  isCustomFontFamily,
   WINDOWS_EMOJI_FALLBACK_FONT,
 } from "./constants";
 
 import type { MaybePromise, ResolutionType } from "./utility-types";
+import type { FontString, UnsubscribeCallback, Zoom } from "./types";
 
-import type { EVENT } from "./constants";
+import type { EVENT, FontFamily } from "./constants";
 
 let mockDateTime: string | null = null;
 
@@ -46,10 +41,37 @@ export const getDateTime = () => {
 export const capitalizeString = (str: string) =>
   str.charAt(0).toUpperCase() + str.slice(1);
 
+/**
+ * Resolves the window owning `target`, so that we keep working when the editor
+ * is rendered into another document. Accepts a `Document` as well, in which
+ * case its `defaultView` is used. Falls back to the module realm's window.
+ */
+export const getTargetWindow = (
+  target: Element | EventTarget | Document | null,
+): (Window & typeof globalThis) | null => {
+  const owner = target as
+    | (EventTarget & {
+        ownerDocument?: Document | null;
+        defaultView?: (Window & typeof globalThis) | null;
+      })
+    | null;
+  return (
+    owner?.ownerDocument?.defaultView ??
+    owner?.defaultView ??
+    (typeof window === "undefined" ? null : window)
+  );
+};
+
 export const isToolIcon = (
   target: Element | EventTarget | null,
-): target is HTMLElement =>
-  target instanceof HTMLElement && target.className.includes("ToolIcon");
+): target is HTMLElement => {
+  const targetWindow = getTargetWindow(target);
+  return (
+    !!targetWindow &&
+    target instanceof targetWindow.HTMLElement &&
+    target.className.includes("ToolIcon")
+  );
+};
 
 export const isInputLike = (
   target: Element | EventTarget | null,
@@ -58,19 +80,38 @@ export const isInputLike = (
   | HTMLTextAreaElement
   | HTMLSelectElement
   | HTMLBRElement
-  | HTMLDivElement =>
-  (target instanceof HTMLElement && target.dataset.type === "wysiwyg") ||
-  target instanceof HTMLBRElement || // newline in wysiwyg
-  target instanceof HTMLInputElement ||
-  target instanceof HTMLTextAreaElement ||
-  target instanceof HTMLSelectElement;
-
-export const isInteractive = (target: Element | EventTarget | null) => {
+  | HTMLDivElement => {
+  const targetWindow = getTargetWindow(target);
   return (
-    isInputLike(target) ||
-    (target instanceof Element && !!target.closest("label, button"))
+    !!targetWindow &&
+    ((target instanceof targetWindow.HTMLElement &&
+      target.dataset.type === "wysiwyg") ||
+      target instanceof targetWindow.HTMLBRElement || // newline in wysiwyg
+      target instanceof targetWindow.HTMLInputElement ||
+      target instanceof targetWindow.HTMLTextAreaElement ||
+      target instanceof targetWindow.HTMLSelectElement)
   );
 };
+
+export const isInteractive = (target: Element | EventTarget | null) => {
+  const targetWindow = getTargetWindow(target);
+  return (
+    isInputLike(target) ||
+    (!!targetWindow &&
+      target instanceof targetWindow.Element &&
+      !!target.closest("label, button"))
+  );
+};
+
+const WRITABLE_INPUT_TYPES = new Set([
+  "text",
+  "number",
+  "password",
+  "search",
+  "email",
+  "url",
+  "tel",
+]);
 
 export const isWritableElement = (
   target: Element | EventTarget | null,
@@ -78,21 +119,49 @@ export const isWritableElement = (
   | HTMLInputElement
   | HTMLTextAreaElement
   | HTMLBRElement
-  | HTMLDivElement =>
-  (target instanceof HTMLElement && target.dataset.type === "wysiwyg") ||
-  target instanceof HTMLBRElement || // newline in wysiwyg
-  target instanceof HTMLTextAreaElement ||
-  (target instanceof HTMLInputElement &&
-    (target.type === "text" ||
-      target.type === "number" ||
-      target.type === "password" ||
-      target.type === "search"));
+  | HTMLDivElement => {
+  const targetWindow = getTargetWindow(target);
+  return (
+    !!targetWindow &&
+    ((target instanceof targetWindow.HTMLElement &&
+      target.dataset.type === "wysiwyg") ||
+      target instanceof targetWindow.HTMLBRElement || // newline in wysiwyg
+      target instanceof targetWindow.HTMLTextAreaElement ||
+      (target instanceof targetWindow.HTMLInputElement &&
+        WRITABLE_INPUT_TYPES.has(target.type)) ||
+      (target instanceof targetWindow.HTMLElement &&
+        target.closest(".cm-editor") !== null))
+  );
+};
+
+export const isInsideShortcutIsolatedElement = (
+  target: Element | EventTarget | null,
+): boolean => {
+  const targetWindow = getTargetWindow(target);
+  return (
+    !!targetWindow &&
+    target instanceof targetWindow.Element &&
+    target.closest("[data-prevent-excalidraw-shortcuts]") !== null
+  );
+};
 
 export const getFontFamilyString = ({
   fontFamily,
 }: {
-  fontFamily: FontFamilyValues;
+  fontFamily: FontFamily;
 }) => {
+  // Custom font - referred to by its generated CSS name, never by the id
+  // itself (see `getCustomFontCSSFamily`), plus the generic fallbacks. Also
+  // covers a string we can't resolve (i.e. a bare "Comic Sans MS" kept by
+  // `restore`): its generated name matches no font, so it renders in the
+  // fallbacks on every machine rather than in whatever happens to be installed
+  if (isCustomFontFamily(fontFamily)) {
+    const fallbacks = getFontFamilyFallbacks(fontFamily);
+    return `${getCustomFontCSSFamily(fontFamily)}${fallbacks
+      .map((x) => `, ${x}`)
+      .join("")}`;
+  }
+
   for (const [fontFamilyString, id] of Object.entries(FONT_FAMILY)) {
     if (id === fontFamily) {
       return `${fontFamilyString}${getFontFamilyFallbacks(id)
@@ -109,7 +178,7 @@ export const getFontString = ({
   fontFamily,
 }: {
   fontSize: number;
-  fontFamily: FontFamilyValues;
+  fontFamily: FontFamily;
 }) => {
   return `${fontSize}px ${getFontFamilyString({ fontFamily })}` as FontString;
 };
@@ -148,54 +217,50 @@ export const debounce = <T extends any[]>(
   return ret;
 };
 
-// throttle callback to execute once per animation frame
+// throttle callback to execute once per animation frame using the latest args
 export const throttleRAF = <T extends any[]>(
   fn: (...args: T) => void,
-  opts?: { trailing?: boolean },
+  ownerWindow?: Pick<Window, "requestAnimationFrame" | "cancelAnimationFrame">,
 ) => {
   let timerId: number | null = null;
   let lastArgs: T | null = null;
-  let lastArgsTrailing: T | null = null;
 
-  const scheduleFunc = (args: T) => {
-    timerId = window.requestAnimationFrame(() => {
+  // resolved lazily so module-scope callers work in environments without
+  // a global window (headless import)
+  const getOwnerWindow = () => ownerWindow ?? window;
+
+  const scheduleFunc = () => {
+    timerId = getOwnerWindow().requestAnimationFrame(() => {
       timerId = null;
-      fn(...args);
+      const args = lastArgs;
       lastArgs = null;
-      if (lastArgsTrailing) {
-        lastArgs = lastArgsTrailing;
-        lastArgsTrailing = null;
-        scheduleFunc(lastArgs);
+
+      if (args) {
+        fn(...args);
       }
     });
   };
 
   const ret = (...args: T) => {
-    if (isTestEnv()) {
-      fn(...args);
-      return;
-    }
     lastArgs = args;
     if (timerId === null) {
-      scheduleFunc(lastArgs);
-    } else if (opts?.trailing) {
-      lastArgsTrailing = args;
+      scheduleFunc();
     }
   };
   ret.flush = () => {
     if (timerId !== null) {
-      cancelAnimationFrame(timerId);
+      getOwnerWindow().cancelAnimationFrame(timerId);
       timerId = null;
     }
     if (lastArgs) {
-      fn(...(lastArgsTrailing || lastArgs));
-      lastArgs = lastArgsTrailing = null;
+      fn(...lastArgs);
+      lastArgs = null;
     }
   };
   ret.cancel = () => {
-    lastArgs = lastArgsTrailing = null;
+    lastArgs = null;
     if (timerId !== null) {
-      cancelAnimationFrame(timerId);
+      getOwnerWindow().cancelAnimationFrame(timerId);
       timerId = null;
     }
   };
@@ -210,135 +275,6 @@ export const throttleRAF = <T extends any[]>(
  */
 export const easeOut = (k: number) => {
   return 1 - Math.pow(1 - k, 4);
-};
-
-const easeOutInterpolate = (from: number, to: number, progress: number) => {
-  return (to - from) * easeOut(progress) + from;
-};
-
-/**
- * Animates values from `fromValues` to `toValues` using the requestAnimationFrame API.
- * Executes the `onStep` callback on each step with the interpolated values.
- * Returns a function that can be called to cancel the animation.
- *
- * @example
- * // Example usage:
- * const fromValues = { x: 0, y: 0 };
- * const toValues = { x: 100, y: 200 };
- * const onStep = ({x, y}) => {
- *   setState(x, y)
- * };
- * const onCancel = () => {
- *   console.log("Animation canceled");
- * };
- *
- * const cancelAnimation = easeToValuesRAF({
- *   fromValues,
- *   toValues,
- *   onStep,
- *   onCancel,
- * });
- *
- * // To cancel the animation:
- * cancelAnimation();
- */
-export const easeToValuesRAF = <
-  T extends Record<keyof T, number>,
-  K extends keyof T,
->({
-  fromValues,
-  toValues,
-  onStep,
-  duration = 250,
-  interpolateValue,
-  onStart,
-  onEnd,
-  onCancel,
-}: {
-  fromValues: T;
-  toValues: T;
-  /**
-   * Interpolate a single value.
-   * Return undefined to be handled by the default interpolator.
-   */
-  interpolateValue?: (
-    fromValue: number,
-    toValue: number,
-    /** no easing applied  */
-    progress: number,
-    key: K,
-  ) => number | undefined;
-  onStep: (values: T) => void;
-  duration?: number;
-  onStart?: () => void;
-  onEnd?: () => void;
-  onCancel?: () => void;
-}) => {
-  let canceled = false;
-  let frameId = 0;
-  let startTime: number;
-
-  function step(timestamp: number) {
-    if (canceled) {
-      return;
-    }
-    if (startTime === undefined) {
-      startTime = timestamp;
-      onStart?.();
-    }
-
-    const elapsed = Math.min(timestamp - startTime, duration);
-    const factor = easeOut(elapsed / duration);
-
-    const newValues = {} as T;
-
-    Object.keys(fromValues).forEach((key) => {
-      const _key = key as keyof T;
-      const result = ((toValues[_key] - fromValues[_key]) * factor +
-        fromValues[_key]) as T[keyof T];
-      newValues[_key] = result;
-    });
-
-    onStep(newValues);
-
-    if (elapsed < duration) {
-      const progress = elapsed / duration;
-
-      const newValues = {} as T;
-
-      Object.keys(fromValues).forEach((key) => {
-        const _key = key as K;
-        const startValue = fromValues[_key];
-        const endValue = toValues[_key];
-
-        let result;
-
-        result = interpolateValue
-          ? interpolateValue(startValue, endValue, progress, _key)
-          : easeOutInterpolate(startValue, endValue, progress);
-
-        if (result == null) {
-          result = easeOutInterpolate(startValue, endValue, progress);
-        }
-
-        newValues[_key] = result as T[K];
-      });
-      onStep(newValues);
-
-      frameId = window.requestAnimationFrame(step);
-    } else {
-      onStep(toValues);
-      onEnd?.();
-    }
-  }
-
-  frameId = window.requestAnimationFrame(step);
-
-  return () => {
-    onCancel?.();
-    canceled = true;
-    window.cancelAnimationFrame(frameId);
-  };
 };
 
 // https://github.com/lodash/lodash/blob/es/chunk.js
@@ -377,43 +313,6 @@ export const removeSelection = () => {
 
 export const distance = (x: number, y: number) => Math.abs(x - y);
 
-export const isSelectionLikeTool = (type: ToolType | "custom") => {
-  return type === "selection" || type === "lasso";
-};
-
-export const updateActiveTool = (
-  appState: Pick<AppState, "activeTool">,
-  data: ((
-    | {
-        type: ToolType;
-      }
-    | { type: "custom"; customType: string }
-  ) & { locked?: boolean; fromSelection?: boolean }) & {
-    lastActiveToolBeforeEraser?: ActiveTool | null;
-  },
-): AppState["activeTool"] => {
-  if (data.type === "custom") {
-    return {
-      ...appState.activeTool,
-      type: "custom",
-      customType: data.customType,
-      locked: data.locked ?? appState.activeTool.locked,
-    };
-  }
-
-  return {
-    ...appState.activeTool,
-    lastActiveTool:
-      data.lastActiveToolBeforeEraser === undefined
-        ? appState.activeTool.lastActiveTool
-        : data.lastActiveToolBeforeEraser,
-    type: data.type,
-    customType: null,
-    locked: data.locked ?? appState.activeTool.locked,
-    fromSelection: data.fromSelection ?? false,
-  };
-};
-
 export const isFullScreen = () =>
   document.fullscreenElement?.nodeName === "HTML";
 
@@ -441,7 +340,7 @@ export const viewportCoordsToSceneCoords = (
   const x = (clientX - offsetLeft) / zoom.value - scrollX;
   const y = (clientY - offsetTop) / zoom.value - scrollY;
 
-  return { x, y };
+  return { x, y } as GlobalCoord;
 };
 
 export const sceneCoordsToViewportCoords = (
@@ -480,6 +379,13 @@ const RE_RTL_CHECK = new RegExp(`^[^${RS_LTR_CHARS}]*[${RS_RTL_CHARS}]`);
  * See https://github.com/excalidraw/excalidraw/pull/1722#discussion_r436340171
  */
 export const isRTL = (text: string) => RE_RTL_CHECK.test(text);
+
+const RE_RTL_CHARS = new RegExp(`[${RS_RTL_CHARS}]`);
+/**
+ * Checks whether the text has any RTL character, i.e. whether it may be laid
+ * out bidirectionally.
+ */
+export const hasRTLChars = (text: string) => RE_RTL_CHARS.test(text);
 
 export const tupleToCoors = (
   xyTuple: readonly [number, number],
@@ -612,12 +518,14 @@ export const supportsEmoji = () => {
 export const getNearestScrollableContainer = (
   element: HTMLElement,
 ): HTMLElement | Document => {
+  const ownerDocument = element.ownerDocument;
+  const ownerWindow = ownerDocument.defaultView ?? window;
   let parent = element.parentElement;
   while (parent) {
-    if (parent === document.body) {
-      return document;
+    if (parent === ownerDocument.body) {
+      return ownerDocument;
     }
-    const { overflowY } = window.getComputedStyle(parent);
+    const { overflowY } = ownerWindow.getComputedStyle(parent);
     const hasScrollableContent = parent.scrollHeight > parent.clientHeight;
     if (
       hasScrollableContent &&
@@ -629,7 +537,7 @@ export const getNearestScrollableContainer = (
     }
     parent = parent.parentElement;
   }
-  return document;
+  return ownerDocument;
 };
 
 export const focusNearestParent = (element: HTMLInputElement) => {
@@ -921,6 +829,127 @@ export const isShallowEqual = <
     }
     return ret;
   });
+};
+
+/**
+ * Whether two values hold the same data, compared by content, recursively:
+ * arrays, plain objects and `Map`s (their keys by identity, as a `Map` does),
+ * `Set`s by their members (by identity too), `Date`s by the time they hold.
+ * Anything else by identity (`===`): class instances, typed arrays... and
+ * objects made by another window's JavaScript, whose `Object`, `Map`...
+ * differ from this one's.
+ *
+ * Stops at the first difference and allocates nothing for arrays and plain
+ * objects: far cheaper than comparing `JSON.stringify()` output, and a
+ * `bigint` doesn't throw. Not for data with cycles.
+ */
+export const isDeepEqual = (
+  a: unknown,
+  b: unknown,
+  opts?: {
+    /**
+     * An object key set to `undefined` counts as missing, as it does once the
+     * object went through JSON. Default `false`: `{ a: undefined }` and `{}`
+     * differ.
+     */
+    ignoreUndefined?: boolean;
+  },
+): boolean => _isDeepEqual(a, b, opts?.ignoreUndefined ?? false);
+
+/** an object literal's, or one without a prototype */
+const isPlainObject = (value: object) => {
+  const prototype = Object.getPrototypeOf(value);
+  return prototype === Object.prototype || prototype === null;
+};
+
+const _isDeepEqual = (
+  a: unknown,
+  b: unknown,
+  ignoreUndefined: boolean,
+): boolean => {
+  if (a === b) {
+    return true;
+  }
+  if (
+    typeof a !== "object" ||
+    typeof b !== "object" ||
+    a === null ||
+    b === null ||
+    Array.isArray(a) !== Array.isArray(b)
+  ) {
+    return false;
+  }
+  if (Array.isArray(a)) {
+    const arrayB = b as unknown[];
+    if (a.length !== arrayB.length) {
+      return false;
+    }
+    for (let i = 0; i < a.length; i++) {
+      if (!_isDeepEqual(a[i], arrayB[i], ignoreUndefined)) {
+        return false;
+      }
+    }
+    return true;
+  }
+  // plain objects first: what data mostly holds
+  const isPlain = isPlainObject(a);
+  if (isPlain !== isPlainObject(b)) {
+    return false;
+  }
+  if (isPlain) {
+    const objectA = a as Record<string, unknown>;
+    const objectB = b as Record<string, unknown>;
+    // every key `a` has, `b` has with the same value: then `b` has no other
+    // one when it has as many
+    let keysA = 0;
+    for (const key of Object.keys(objectA)) {
+      if (ignoreUndefined && objectA[key] === undefined) {
+        continue;
+      }
+      if (
+        (!ignoreUndefined &&
+          !Object.prototype.hasOwnProperty.call(objectB, key)) ||
+        !_isDeepEqual(objectA[key], objectB[key], ignoreUndefined)
+      ) {
+        return false;
+      }
+      keysA++;
+    }
+    let keysB = 0;
+    for (const key of Object.keys(objectB)) {
+      if (!ignoreUndefined || objectB[key] !== undefined) {
+        keysB++;
+      }
+    }
+    return keysA === keysB;
+  }
+  if (a instanceof Map) {
+    if (!(b instanceof Map) || a.size !== b.size) {
+      return false;
+    }
+    for (const [key, value] of a) {
+      if (!b.has(key) || !_isDeepEqual(value, b.get(key), ignoreUndefined)) {
+        return false;
+      }
+    }
+    return true;
+  }
+  if (a instanceof Set) {
+    if (!(b instanceof Set) || a.size !== b.size) {
+      return false;
+    }
+    for (const value of a) {
+      if (!b.has(value)) {
+        return false;
+      }
+    }
+    return true;
+  }
+  if (a instanceof Date) {
+    return b instanceof Date && Object.is(a.getTime(), b.getTime());
+  }
+  // not the same object (checked first): nothing to tell their data by
+  return false;
 };
 
 // taken from Radix UI
@@ -1329,4 +1358,11 @@ export const setFeatureFlag = <F extends keyof FEATURE_FLAGS>(
   } catch (e) {
     console.error("unable to set feature flag", e);
   }
+};
+
+export const oneOf = <N extends string | number | symbol | null, H extends N>(
+  needle: N,
+  haystack: readonly H[],
+): needle is H => {
+  return haystack.includes(needle as any);
 };
