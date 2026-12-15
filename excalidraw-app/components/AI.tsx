@@ -20,9 +20,12 @@ import { TTDIndexedDBAdapter } from "../data/TTDStorage";
 
 export const AIComponents = ({
   excalidrawAPI,
+  onAuthRequired,
 }: {
   excalidrawAPI: ExcalidrawImperativeAPI;
+  onAuthRequired?: () => void;
 }) => {
+  const aiBackend = import.meta.env.VITE_APP_AI_BACKEND || "/api";
   useOnExcalidrawStateChange(
     (appState) => appState.openDialog?.name === "ttd",
     (isTTDDialogOpen) => {
@@ -63,11 +66,10 @@ export const AIComponents = ({
           const textFromFrameChildren = getTextFromElements(children);
 
           const response = await fetch(
-            `${
-              import.meta.env.VITE_APP_AI_BACKEND
-            }/v1/ai/diagram-to-code/generate-streaming`,
+            `${aiBackend}/v1/ai/diagram-to-code/generate-streaming`,
             {
               method: "POST",
+              credentials: "include",
               headers: {
                 Accept: "text/event-stream",
                 "Content-Type": "application/json",
@@ -81,6 +83,11 @@ export const AIComponents = ({
           );
 
           if (!response.ok) {
+            if (response.status === 401) {
+              onAuthRequired?.();
+              throw new Error("Please sign in to use Diagram to Code.");
+            }
+
             const text = await response.text();
             const errorJSON = safelyParseJSON(text);
 
@@ -91,21 +98,17 @@ export const AIComponents = ({
             if (errorJSON.statusCode === 429) {
               return {
                 html: `<html>
-                <body style="margin: 0; text-align: center">
-                <div style="display: flex; align-items: center; justify-content: center; flex-direction: column; height: 100vh; padding: 0 60px">
-                  <div style="color:red">Too many requests today,</br>please try again tomorrow!</div>
-                  </br>
-                  </br>
-                  <div>You can also try <a href="${
-                    import.meta.env.VITE_APP_PLUS_LP
-                  }/plus?utm_source=excalidraw&utm_medium=app&utm_content=d2c" target="_blank" rel="noopener">Excalidraw+</a> to get more requests.</div>
+                <body style="margin: 0; text-align: center; font-family: system-ui, sans-serif;">
+                <div style="display: flex; align-items: center; justify-content: center; flex-direction: column; height: 100vh; padding: 0 40px">
+                  <div style="color:#dc2626;font-weight:600;">Daily AI request limit reached.</div>
+                  <p style="color:#6b7280;font-size:14px;">Please try again tomorrow or increase AI_DAILY_LIMIT_PER_USER in your deployment settings.</p>
                 </div>
                 </body>
                 </html>`,
               };
             }
 
-            throw new Error(errorJSON.message || text);
+            throw new Error(errorJSON.error || errorJSON.message || text);
           }
 
           const reader = response.body?.getReader();
@@ -167,15 +170,17 @@ export const AIComponents = ({
           const { onChunk, onStreamCreated, signal, messages } = props;
 
           const result = await TTDStreamFetch({
-            url: `${
-              import.meta.env.VITE_APP_AI_BACKEND
-            }/v1/ai/text-to-diagram/chat-streaming`,
+            url: `${aiBackend}/v1/ai/text-to-diagram/chat-streaming`,
             messages,
             onChunk,
             onStreamCreated,
             extractRateLimits: true,
             signal,
           });
+
+          if (result.error?.status === 401) {
+            onAuthRequired?.();
+          }
 
           return result;
         }}

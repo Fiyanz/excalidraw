@@ -4,6 +4,7 @@ import {
   Region,
   TTDDialogTrigger,
   CaptureUpdateAction,
+  getSceneVersion,
   reconcileElements,
   useEditorInterface,
   ExcalidrawAPIProvider,
@@ -30,6 +31,7 @@ import {
   resolvablePromise,
   isRunningInIframe,
   isDevEnv,
+  isInsideShortcutIsolatedElement,
 } from "@excalidraw/common";
 import polyfill from "@excalidraw/excalidraw/polyfill";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
@@ -42,7 +44,6 @@ import {
   DiscordIcon,
   ExcalLogo,
   usersIcon,
-  exportToPlus,
   share,
   youtubeIcon,
 } from "@excalidraw/excalidraw/components/icons";
@@ -88,7 +89,7 @@ import {
 } from "./app-jotai";
 import {
   FIREBASE_STORAGE_PREFIXES,
-  isExcalidrawPlusSignedUser,
+  GITHUB_REPO_URL,
   STORAGE_KEYS,
   SYNC_BROWSER_TABS_TIMEOUT,
 } from "./app_constants";
@@ -99,14 +100,27 @@ import Collab, {
   isOfflineAtom,
   userToFollowAtom,
 } from "./collab/Collab";
+import { AuthProvider, useAuth } from "./auth/AuthContext";
+import { AuthDialog } from "./auth/AuthDialog";
+import { AccountMenu } from "./components/AccountMenu";
 import { AppFooter } from "./components/AppFooter";
 import { AppMainMenu } from "./components/AppMainMenu";
 import { AppWelcomeScreen } from "./components/AppWelcomeScreen";
-import {
-  ExportToExcalidrawPlus,
-  exportToExcalidrawPlus,
-} from "./components/ExportToExcalidrawPlus";
+import { CommentPinsOverlay } from "./components/Comments/CommentPinsOverlay";
+import { PresentationPlayer } from "./components/Presentation/PresentationPlayer";
 import { TopErrorBoundary } from "./components/TopErrorBoundary";
+import { VersionHistoryDialog } from "./components/VersionHistory/VersionHistoryDialog";
+import { ShareWorkspaceDialog } from "./components/Workspaces/ShareWorkspaceDialog";
+import { SharedSceneView } from "./components/Workspaces/SharedSceneView";
+import { WorkspaceExplorer } from "./components/Workspaces/WorkspaceExplorer";
+import { storedFilesToBinaryFiles } from "./data/sceneThumbnail";
+import { workspaceApi } from "./data/workspaceApi";
+import {
+  WORKSPACE_SHORTCUTS,
+  matchWorkspaceShortcut,
+} from "./data/workspaceShortcuts";
+import { useComments } from "./hooks/useComments";
+import { useWorkspaceAutoSave } from "./hooks/useWorkspaceAutoSave";
 
 import {
   exportToBackend,
@@ -147,10 +161,12 @@ import { fontProviders } from "./data/googleFonts";
 
 import "./index.scss";
 
-import { ExcalidrawPlusPromoBanner } from "./components/ExcalidrawPlusPromoBanner";
 import { AppSidebar } from "./components/AppSidebar";
+import { SaveIcon } from "./components/icons";
 
 import type { CollabAPI } from "./collab/Collab";
+import type { WorkspaceDetail, WorkspaceSummary } from "./data/workspaceApi";
+import type { PresentationSlide } from "./hooks/usePresentationDeck";
 
 polyfill();
 
@@ -172,6 +188,15 @@ declare global {
 }
 
 let pwaEvent: BeforeInstallPromptEvent | null = null;
+
+function isTypingElement(target: HTMLElement | null): boolean {
+  return Boolean(
+    target?.tagName === "INPUT" ||
+      target?.tagName === "TEXTAREA" ||
+      target?.tagName === "SELECT" ||
+      target?.isContentEditable,
+  );
+}
 
 // Adding a listener outside of the component as it may (?) need to be
 // subscribed early to catch the event.
@@ -725,6 +750,8 @@ const ExcalidrawWrapper = () => {
     appState: AppState,
     files: BinaryFiles,
   ) => {
+    scheduleAutoSave(elements);
+
     if (collabAPI?.isCollaborating()) {
       collabAPI.syncElements(elements);
     }
@@ -829,9 +856,204 @@ const ExcalidrawWrapper = () => {
     );
   };
 
+  const { user, openAuthModal, isAuthModalOpen } = useAuth();
   const isOffline = useAtomValue(isOfflineAtom);
   const isCollabAvailable =
     !isCollabDisabled && (!isOffline || isCollaborating);
+
+  const [showWorkspaceExplorer, setShowWorkspaceExplorer] = useState(false);
+  const [showHistoryDialog, setShowHistoryDialog] = useState(false);
+  const [shareTargetWorkspace, setShareTargetWorkspace] =
+    useState<WorkspaceSummary | null>(null);
+  const [activeWorkspace, setActiveWorkspace] =
+    useState<WorkspaceSummary | null>(null);
+  const [presentationOrder, setPresentationOrder] = useState<string[]>([]);
+  const [presentationPlayer, setPresentationPlayer] = useState<{
+    slides: PresentationSlide[];
+    startIndex: number;
+  } | null>(null);
+
+  const activeWorkspaceId = activeWorkspace?.id ?? null;
+
+  const {
+    saveStatus,
+    saveNow,
+    scheduleAutoSave,
+    scheduleMetadataSave,
+    markWorkspaceLoaded,
+    resetAutoSave,
+  } = useWorkspaceAutoSave({
+    excalidrawAPI,
+    activeWorkspaceId,
+    presentationOrder,
+    isAuthenticated: !!user,
+  });
+
+  const commentsState = useComments({
+    workspaceId: activeWorkspaceId,
+    isAuthenticated: !!user,
+    excalidrawAPI,
+  });
+
+  const handleOpenWorkspaces = useCallback(() => {
+    if (!user) {
+      openAuthModal();
+      return;
+    }
+    setShowWorkspaceExplorer(true);
+  }, [openAuthModal, user]);
+
+  const handleSaveWorkspace = useCallback(async () => {
+    if (!user) {
+      openAuthModal();
+      excalidrawAPI?.setToast({
+        message: "Sign in to save to Cloud Workspaces",
+        duration: 2500,
+      });
+      return;
+    }
+
+    if (!activeWorkspaceId) {
+      setShowWorkspaceExplorer(true);
+      return;
+    }
+
+    const saved = await saveNow(true);
+    excalidrawAPI?.setToast({
+      message: saved
+        ? `Saved to "${activeWorkspace?.name ?? "workspace"}"`
+        : "Failed to save workspace",
+      duration: 2500,
+    });
+  }, [
+    activeWorkspace?.name,
+    activeWorkspaceId,
+    excalidrawAPI,
+    openAuthModal,
+    saveNow,
+    user,
+  ]);
+
+  const handleWorkspaceLoaded = useCallback(
+    (detail: WorkspaceDetail) => {
+      setActiveWorkspace(detail);
+      setPresentationOrder(detail.presentationOrder || []);
+      markWorkspaceLoaded(
+        detail.files.map((file) => file.id),
+        getSceneVersion((detail.scene.elements || []) as any),
+      );
+      const targetPath = `/w/${detail.id}`;
+      if (window.location.pathname !== targetPath) {
+        window.history.replaceState(null, "", targetPath);
+      }
+    },
+    [markWorkspaceLoaded],
+  );
+
+  const handleReloadActiveWorkspace = useCallback(async () => {
+    if (!activeWorkspaceId || !excalidrawAPI) {
+      return;
+    }
+    const detail = await workspaceApi.loadWorkspace(activeWorkspaceId);
+    const binaryFiles = storedFilesToBinaryFiles(detail.files);
+    if (Object.keys(binaryFiles).length > 0) {
+      excalidrawAPI.addFiles(Object.values(binaryFiles));
+    }
+    excalidrawAPI.updateScene({
+      elements: (detail.scene.elements || []) as any,
+      appState: (detail.scene.appState || {}) as any,
+    });
+    handleWorkspaceLoaded(detail);
+  }, [activeWorkspaceId, excalidrawAPI, handleWorkspaceLoaded]);
+
+  useEffect(() => {
+    if (!excalidrawAPI || !user) {
+      return;
+    }
+    const match = window.location.pathname.match(/^\/w\/([^/]+)$/);
+    if (!match || activeWorkspaceId === match[1]) {
+      return;
+    }
+    workspaceApi
+      .loadWorkspace(match[1])
+      .then((detail) => {
+        const binaryFiles = storedFilesToBinaryFiles(detail.files);
+        if (Object.keys(binaryFiles).length > 0) {
+          excalidrawAPI.addFiles(Object.values(binaryFiles));
+        }
+        excalidrawAPI.updateScene({
+          elements: (detail.scene.elements || []) as any,
+          appState: (detail.scene.appState || {}) as any,
+        });
+        handleWorkspaceLoaded(detail);
+      })
+      .catch((error) => {
+        console.error("Failed to load workspace from URL:", error);
+      });
+  }, [activeWorkspaceId, excalidrawAPI, handleWorkspaceLoaded, user]);
+
+  const isAnyCustomDialogOpen =
+    isAuthModalOpen ||
+    showWorkspaceExplorer ||
+    showHistoryDialog ||
+    Boolean(shareTargetWorkspace);
+
+  useEffect(() => {
+    const handleKeyDown = (e: KeyboardEvent) => {
+      const target = e.target as HTMLElement | null;
+      if (isTypingElement(target)) {
+        return;
+      }
+
+      const workspaceShortcut = matchWorkspaceShortcut(e);
+      if (workspaceShortcut === "open" && showWorkspaceExplorer) {
+        e.preventDefault();
+        e.stopPropagation();
+        setShowWorkspaceExplorer(false);
+        return;
+      }
+
+      if (isAnyCustomDialogOpen || isInsideShortcutIsolatedElement(target)) {
+        return;
+      }
+
+      if (workspaceShortcut === "save") {
+        e.preventDefault();
+        e.stopPropagation();
+        void handleSaveWorkspace();
+      } else if (workspaceShortcut === "open") {
+        e.preventDefault();
+        e.stopPropagation();
+        handleOpenWorkspaces();
+      } else if (workspaceShortcut === "history" && activeWorkspaceId && user) {
+        e.preventDefault();
+        e.stopPropagation();
+        setShowHistoryDialog(true);
+      } else if (
+        e.shiftKey &&
+        !e.ctrlKey &&
+        !e.metaKey &&
+        !e.altKey &&
+        e.key.toLowerCase() === "c" &&
+        activeWorkspaceId &&
+        user
+      ) {
+        e.preventDefault();
+        commentsState.setPlacingComment((prev) => !prev);
+      }
+    };
+
+    window.addEventListener("keydown", handleKeyDown, true);
+    return () => window.removeEventListener("keydown", handleKeyDown, true);
+  }, [
+    activeWorkspaceId,
+    commentsState,
+    handleOpenWorkspaces,
+    handleSaveWorkspace,
+    isAnyCustomDialogOpen,
+    showWorkspaceExplorer,
+    user,
+  ]);
 
   useEffect(() => {
     if (!isCollabAvailable) {
@@ -915,43 +1137,34 @@ const ExcalidrawWrapper = () => {
     );
   }
 
-  const ExcalidrawPlusCommand = {
-    label: "Excalidraw+",
-    category: DEFAULT_CATEGORIES.links,
+  const OpenWorkspacesCommand = {
+    label: "Cloud Workspaces",
+    category: DEFAULT_CATEGORIES.app,
     predicate: true,
     icon: <div style={{ width: 14 }}>{ExcalLogo}</div>,
-    keywords: ["plus", "cloud", "server"],
+    shortcut: WORKSPACE_SHORTCUTS.open,
+    keywords: ["workspaces", "cloud", "folders", "save", "open"],
+    perform: handleOpenWorkspaces,
+  };
+  const SaveWorkspaceCommand = {
+    label: activeWorkspace ? "Save Workspace" : "Save to Cloud Workspace",
+    category: DEFAULT_CATEGORIES.app,
+    predicate: true,
+    icon: <div style={{ width: 14 }}>{SaveIcon}</div>,
+    shortcut: WORKSPACE_SHORTCUTS.save,
+    keywords: ["save", "cloud", "workspace"],
     perform: () => {
-      window.open(
-        `${
-          import.meta.env.VITE_APP_PLUS_LP
-        }/plus?utm_source=excalidraw&utm_medium=app&utm_content=command_palette`,
-        "_blank",
-      );
+      void handleSaveWorkspace();
     },
   };
-  const ExcalidrawPlusAppCommand = {
-    label: "Sign up",
-    category: DEFAULT_CATEGORIES.links,
-    predicate: true,
+  const VersionHistoryCommand = {
+    label: "Version History",
+    category: DEFAULT_CATEGORIES.app,
+    predicate: () => !!activeWorkspaceId,
     icon: <div style={{ width: 14 }}>{ExcalLogo}</div>,
-    keywords: [
-      "excalidraw",
-      "plus",
-      "cloud",
-      "server",
-      "signin",
-      "login",
-      "signup",
-    ],
-    perform: () => {
-      window.open(
-        `${
-          import.meta.env.VITE_APP_PLUS_APP
-        }?utm_source=excalidraw&utm_medium=app&utm_content=command_palette`,
-        "_blank",
-      );
-    },
+    shortcut: WORKSPACE_SHORTCUTS.history,
+    keywords: ["history", "versions", "snapshots", "restore"],
+    perform: () => setShowHistoryDialog(true),
   };
 
   return (
@@ -975,30 +1188,6 @@ const ExcalidrawWrapper = () => {
             toggleTheme: true,
             export: {
               onExportToBackend,
-              renderCustomUI: excalidrawAPI
-                ? (elements, appState, files) => {
-                    return (
-                      <ExportToExcalidrawPlus
-                        elements={elements}
-                        appState={appState}
-                        files={files}
-                        name={excalidrawAPI.getName()}
-                        onError={(error) => {
-                          excalidrawAPI?.updateScene({
-                            appState: {
-                              errorMessage: error.message,
-                            },
-                          });
-                        }}
-                        onSuccess={() => {
-                          excalidrawAPI.updateScene({
-                            appState: { openDialog: null },
-                          });
-                        }}
-                      />
-                    );
-                  }
-                : undefined,
             },
           },
         }}
@@ -1020,22 +1209,13 @@ const ExcalidrawWrapper = () => {
           }
         }}
       >
-        {collabAPI && isCollabAvailable && (
-          <Region area="top-right">
-            {/* not while collaborating (the collaborator list needs the
-                room); first to go once it doesn't fit */}
-            {!isCollaborating && (
-              <Region.Item collapse="hide" priority={1} mobile="hide">
-                <ExcalidrawPlusPromoBanner
-                  isSignedIn={isExcalidrawPlusSignedUser}
-                />
-              </Region.Item>
-            )}
-            {collabError.message && (
-              <Region.Item mobile="hide">
-                <CollabError collabError={collabError} />
-              </Region.Item>
-            )}
+        <Region area="top-right">
+          {collabAPI && isCollabAvailable && collabError.message && (
+            <Region.Item mobile="hide">
+              <CollabError collabError={collabError} />
+            </Region.Item>
+          )}
+          {collabAPI && isCollabAvailable && (
             <Region.Item collapse="render" priority={10} mobile="hide">
               {({ collapsed }) => (
                 <LiveCollaborationTrigger
@@ -1048,41 +1228,60 @@ const ExcalidrawWrapper = () => {
                 />
               )}
             </Region.Item>
-          </Region>
-        )}
+          )}
+          {activeWorkspace && (
+            <Region.Item collapse="hide" priority={5} mobile="hide">
+              <button
+                type="button"
+                className="account-menu__signin"
+                onClick={() => setShareTargetWorkspace(activeWorkspace)}
+              >
+                Share
+              </button>
+            </Region.Item>
+          )}
+          <Region.Item priority={20}>
+            <AccountMenu onOpenWorkspaces={handleOpenWorkspaces} />
+          </Region.Item>
+        </Region>
         <AppMainMenu
           onCollabDialogOpen={onCollabDialogOpen}
           isCollaborating={isCollaborating}
           isCollabEnabled={isCollabAvailable}
           theme={appTheme}
           refresh={() => forceRefresh((prev) => !prev)}
+          isAuthenticated={!!user}
+          hasActiveWorkspace={!!activeWorkspaceId}
+          onWorkspacesOpen={handleOpenWorkspaces}
+          onSaveWorkspace={() => {
+            void handleSaveWorkspace();
+          }}
+          onHistoryOpen={() => setShowHistoryDialog(true)}
+          onShareOpen={() => {
+            if (activeWorkspace) {
+              setShareTargetWorkspace(activeWorkspace);
+            }
+          }}
+          onAuthOpen={openAuthModal}
         />
         <AppWelcomeScreen
           onCollabDialogOpen={onCollabDialogOpen}
           isCollabEnabled={isCollabAvailable}
+          isAuthenticated={!!user}
+          onWorkspacesOpen={handleOpenWorkspaces}
+          onAuthOpen={openAuthModal}
         />
         <OverwriteConfirmDialog>
           <OverwriteConfirmDialog.Actions.ExportToImage />
           <OverwriteConfirmDialog.Actions.SaveToDisk />
-          {excalidrawAPI && (
-            <OverwriteConfirmDialog.Action
-              title={t("overwriteConfirm.action.excalidrawPlus.title")}
-              actionLabel={t("overwriteConfirm.action.excalidrawPlus.button")}
-              onClick={() => {
-                exportToExcalidrawPlus(
-                  excalidrawAPI.getSceneElements(),
-                  excalidrawAPI.getAppState(),
-                  excalidrawAPI.getFiles(),
-                  excalidrawAPI.getName(),
-                );
-              }}
-            >
-              {t("overwriteConfirm.action.excalidrawPlus.description")}
-            </OverwriteConfirmDialog.Action>
-          )}
         </OverwriteConfirmDialog>
         <AppFooter onChange={() => excalidrawAPI?.refresh()} />
-        {excalidrawAPI && <AIComponents excalidrawAPI={excalidrawAPI} />}
+        {excalidrawAPI && (
+          <AIComponents
+            excalidrawAPI={excalidrawAPI}
+            onAuthRequired={openAuthModal}
+          />
+        )}
 
         <TTDDialogTrigger />
         {isCollaborating && isOffline && (
@@ -1123,7 +1322,132 @@ const ExcalidrawWrapper = () => {
           }}
         />
 
-        <AppSidebar />
+        <AppSidebar
+          excalidrawAPI={excalidrawAPI}
+          activeWorkspaceId={activeWorkspaceId}
+          isAuthenticated={!!user}
+          presentationOrder={presentationOrder}
+          onPresentationOrderChange={(order) => {
+            setPresentationOrder(order);
+            scheduleMetadataSave();
+          }}
+          onStartPresentation={(slides, startIndex) =>
+            setPresentationPlayer({ slides, startIndex })
+          }
+          comments={{
+            threads: commentsState.threads,
+            statusFilter: commentsState.statusFilter,
+            showPins: commentsState.showPins,
+            placingComment: commentsState.placingComment,
+            activeThreadId: commentsState.activeThreadId,
+            loading: commentsState.loading,
+            error: commentsState.error,
+            onStatusFilterChange: commentsState.setStatusFilter,
+            onToggleShowPins: commentsState.setShowPins,
+            onTogglePlacing: () =>
+              commentsState.setPlacingComment((prev) => !prev),
+            onSelectThread: commentsState.focusThread,
+            onToggleResolve: commentsState.toggleResolve,
+          }}
+          onOpenWorkspaces={handleOpenWorkspaces}
+          onOpenAuth={openAuthModal}
+          workspaceBar={
+            !presentationPlayer
+              ? {
+                  workspaceName: activeWorkspace?.name ?? null,
+                  saveStatus,
+                  onOpenExplorer: handleOpenWorkspaces,
+                  onQuickSave: () => {
+                    void handleSaveWorkspace();
+                  },
+                  onOpenHistory: () => setShowHistoryDialog(true),
+                  onOpenShare: () => {
+                    if (activeWorkspace) {
+                      setShareTargetWorkspace(activeWorkspace);
+                    }
+                  },
+                }
+              : null
+          }
+        />
+
+        {excalidrawAPI && activeWorkspaceId && user && !presentationPlayer && (
+          <CommentPinsOverlay
+            excalidrawAPI={excalidrawAPI}
+            threads={commentsState.threads}
+            showPins={commentsState.showPins}
+            placingComment={commentsState.placingComment}
+            activeThreadId={commentsState.activeThreadId}
+            draftPin={commentsState.draftPin}
+            currentUserId={user.id}
+            onSetDraftPin={commentsState.setDraftPin}
+            onCancelPlacement={() => {
+              commentsState.setPlacingComment(false);
+              commentsState.setDraftPin(null);
+            }}
+            onSelectThread={commentsState.setActiveThreadId}
+            onCreateThread={commentsState.createThread}
+            onReply={commentsState.replyToThread}
+            onToggleResolve={commentsState.toggleResolve}
+            onEdit={commentsState.editComment}
+            onDelete={commentsState.deleteComment}
+          />
+        )}
+
+        {excalidrawAPI && presentationPlayer && (
+          <PresentationPlayer
+            excalidrawAPI={excalidrawAPI}
+            slides={presentationPlayer.slides}
+            initialIndex={presentationPlayer.startIndex}
+            onExit={() => setPresentationPlayer(null)}
+          />
+        )}
+
+        {showWorkspaceExplorer && excalidrawAPI && (
+          <WorkspaceExplorer
+            excalidrawAPI={excalidrawAPI}
+            activeWorkspaceId={activeWorkspaceId}
+            onClose={() => setShowWorkspaceExplorer(false)}
+            onWorkspaceLoaded={handleWorkspaceLoaded}
+            onWorkspaceDeleted={(deletedId) => {
+              if (deletedId === activeWorkspaceId) {
+                setActiveWorkspace(null);
+                resetAutoSave();
+                window.history.replaceState(null, "", "/");
+              }
+            }}
+            onWorkspaceRenamed={(id, name) => {
+              if (id === activeWorkspaceId) {
+                setActiveWorkspace((prev) => (prev ? { ...prev, name } : prev));
+              }
+            }}
+            onShareWorkspace={(ws) => setShareTargetWorkspace(ws)}
+          />
+        )}
+
+        {shareTargetWorkspace && (
+          <ShareWorkspaceDialog
+            workspace={shareTargetWorkspace}
+            onClose={() => setShareTargetWorkspace(null)}
+            onUpdated={(updated) => {
+              setShareTargetWorkspace(updated);
+              if (updated.id === activeWorkspaceId) {
+                setActiveWorkspace(updated);
+              }
+            }}
+          />
+        )}
+
+        {showHistoryDialog && activeWorkspaceId && excalidrawAPI && (
+          <VersionHistoryDialog
+            workspaceId={activeWorkspaceId}
+            excalidrawAPI={excalidrawAPI}
+            onClose={() => setShowHistoryDialog(false)}
+            onRestored={handleReloadActiveWorkspace}
+          />
+        )}
+
+        <AuthDialog />
 
         {errorMessage && (
           <ErrorDialog onClose={() => setErrorMessage("")}>
@@ -1210,11 +1534,7 @@ const ExcalidrawWrapper = () => {
                 "community",
               ],
               perform: () => {
-                window.open(
-                  "https://github.com/excalidraw/excalidraw",
-                  "_blank",
-                  "noopener noreferrer",
-                );
+                window.open(GITHUB_REPO_URL, "_blank", "noopener noreferrer");
               },
             },
             {
@@ -1270,32 +1590,9 @@ const ExcalidrawWrapper = () => {
                 );
               },
             },
-            ...(isExcalidrawPlusSignedUser
-              ? [
-                  {
-                    ...ExcalidrawPlusAppCommand,
-                    label: "Sign in / Go to Excalidraw+",
-                  },
-                ]
-              : [ExcalidrawPlusCommand, ExcalidrawPlusAppCommand]),
-
-            {
-              label: t("overwriteConfirm.action.excalidrawPlus.button"),
-              category: DEFAULT_CATEGORIES.export,
-              icon: exportToPlus,
-              predicate: true,
-              keywords: ["plus", "export", "save", "backup"],
-              perform: () => {
-                if (excalidrawAPI) {
-                  exportToExcalidrawPlus(
-                    excalidrawAPI.getSceneElements(),
-                    excalidrawAPI.getAppState(),
-                    excalidrawAPI.getFiles(),
-                    excalidrawAPI.getName(),
-                  );
-                }
-              },
-            },
+            OpenWorkspacesCommand,
+            SaveWorkspaceCommand,
+            VersionHistoryCommand,
             {
               label: t("labels.installPWA"),
               category: DEFAULT_CATEGORIES.app,
@@ -1326,19 +1623,26 @@ const ExcalidrawWrapper = () => {
 };
 
 const ExcalidrawApp = () => {
-  const isCloudExportWindow =
-    window.location.pathname === APP_ROUTES.excalidrawPlusExport;
-  if (isCloudExportWindow) {
+  const pathname = window.location.pathname;
+  if (pathname === APP_ROUTES.excalidrawPlusExport) {
     return <ExcalidrawPlusIframeExport />;
   }
 
+  const shareMatch = pathname.match(/^\/share\/([^/]+)$/);
+
   return (
     <TopErrorBoundary>
-      <Provider store={appJotaiStore}>
-        <ExcalidrawAPIProvider>
-          <ExcalidrawWrapper />
-        </ExcalidrawAPIProvider>
-      </Provider>
+      <AuthProvider>
+        {shareMatch ? (
+          <SharedSceneView token={shareMatch[1]} />
+        ) : (
+          <Provider store={appJotaiStore}>
+            <ExcalidrawAPIProvider>
+              <ExcalidrawWrapper />
+            </ExcalidrawAPIProvider>
+          </Provider>
+        )}
+      </AuthProvider>
     </TopErrorBoundary>
   );
 };

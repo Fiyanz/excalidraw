@@ -1,0 +1,202 @@
+.presentation-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  height: 100%;
+  padding: 4px 0;
+  color: var(--color-on-surface, #1b1b1f);
+
+  svg {
+    width: 1rem;
+    height: 1rem;
+    flex-shrink: 0;
+    display: block;
+  }
+}
+
+.presentation-panel__header {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.presentation-panel__title {
+  margin: 0;
+  font-size: 14px;
+  font-weight: 700;
+}
+
+.presentation-panel__subtitle {
+  margin: 2px 0 0;
+  font-size: 11px;
+  color: var(--color-gray-50, #999999);
+}
+
+.presentation-panel__play {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  height: 32px;
+  padding: 0 12px;
+  border: 1px solid transparent;
+  border-radius: var(--border-radius-lg, 8px);
+  background: var(--color-primary, #6965db);
+  color: var(--color-surface-lowest, #ffffff);
+  font-family: inherit;
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+  white-space: nowrap;
+
+  &:hover:not(:disabled) {
+    background: var(--color-brand-hover, #5753d0);
+  }
+
+  &:disabled {
+    background: var(--color-surface-low, #ececf4);
+    color: var(--color-disabled, #b8b8b8);
+    border-color: var(--default-border-color, #e0e0e0);
+    cursor: not-allowed;
+  }
+}
+
+.presentation-panel__actions {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 6px;
+}
+
+.presentation-panel__btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  padding: 7px 8px;
+  border-radius: var(--border-radius-lg, 8px);
+  border: 1px solid var(--default-border-color, #e0e0e0);
+  background: var(--color-surface-low, #ececf4);
+  color: var(--color-on-surface, #1b1b1f);
+  font-family: inherit;
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+
+  &:hover:not(:disabled) {
+    background: var(--button-hover-bg, rgba(0, 0, 0, 0.05));
+    border-color: var(--color-brand-hover, #5753d0);
+  }
+
+  &:disabled {
+    color: var(--color-disabled, #b8b8b8);
+    cursor: not-allowed;
+  }
+}
+
+.presentation-panel__empty {
+  padding: 20px 12px;
+  border-radius: var(--border-radius-lg, 8px);
+  border: 1px dashed var(--color-border-outline-variant, #c5c5d0);
+  text-align: center;
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--color-gray-50, #999999);
+}
+
+.presentation-panel__list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  overflow-y: auto;
+  padding-right: 2px;
+}
+
+.presentation-slide-card {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px;
+  border-radius: var(--border-radius-lg, 8px);
+  border: 1px solid var(--default-border-color, #e0e0e0);
+  background: var(--island-bg-color, #ffffff);
+  cursor: pointer;
+
+  &:hover {
+    border-color: var(--color-primary, #6965db);
+  }
+
+  &.is-dragging {
+    opacity: 0.5;
+  }
+}
+
+.presentation-slide-card__num {
+  width: 20px;
+  font-size: 11px;
+  font-weight: 700;
+  color: var(--color-gray-50, #999999);
+  text-align: center;
+}
+
+.presentation-slide-card__thumb {
+  width: 72px;
+  height: 44px;
+  border-radius: var(--border-radius-md, 6px);
+  overflow: hidden;
+  background: var(--color-surface-low, rgba(0, 0, 0, 0.05));
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  font-size: 10px;
+  color: var(--color-gray-50, #999999);
+
+  img {
+    width: 100%;
+    height: 100%;
+    object-fit: cover;
+  }
+}
+
+.presentation-slide-card__info {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.presentation-slide-card__name {
+  font-size: 12px;
+  font-weight: 600;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.presentation-slide-card__controls {
+  display: flex;
+  gap: 4px;
+
+  button {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    border: none;
+    border-radius: var(--border-radius-md, 6px);
+    padding: 4px 6px;
+    background: var(--color-surface-low, rgba(0, 0, 0, 0.06));
+    color: var(--icon-fill-color, #1b1b1f);
+    cursor: pointer;
+
+    &:hover:not(:disabled) {
+      background: var(--button-hover-bg, rgba(0, 0, 0, 0.1));
+    }
+
+    &:disabled {
+      color: var(--color-disabled, #b8b8b8);
+      cursor: not-allowed;
+    }
+  }
+}

@@ -70,3 +70,5 @@ export const COOKIES = {
 export const isExcalidrawPlusSignedUser = document.cookie.includes(
   COOKIES.AUTH_STATE_COOKIE,
 );
+
+export const GITHUB_REPO_URL = "https://github.com/fiyanz/excalidraw";

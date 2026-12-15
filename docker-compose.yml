@@ -1,24 +1,21 @@
 services:
-  excalidraw:
-    build:
-      context: .
-      args:
-        - NODE_ENV=development
-    container_name: excalidraw
+  postgres:
+    image: postgres:16-alpine
+    container_name: excalidraw-postgres
+    restart: unless-stopped
     ports:
-      - "3000:80"
-    restart: on-failure
-    stdin_open: true
-    healthcheck:
-      disable: true
+      - "5432:5432"
     environment:
-      - NODE_ENV=development
+      - POSTGRES_DB=excalidraw
+      - POSTGRES_USER=excalidraw
+      - POSTGRES_PASSWORD=excalidraw
     volumes:
-      - ./:/opt/node_app/app:delegated
-      - ./package.json:/opt/node_app/package.json
-      - ./pnpm-lock.yaml:/opt/node_app/pnpm-lock.yaml
-      - ./pnpm-workspace.yaml:/opt/node_app/pnpm-workspace.yaml
-      - notused:/opt/node_app/app/node_modules
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U excalidraw -d excalidraw"]
+      interval: 5s
+      timeout: 5s
+      retries: 5
 
 volumes:
-  notused:
+  pgdata:

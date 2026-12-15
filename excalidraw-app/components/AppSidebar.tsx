@@ -1,131 +1,107 @@
-import { DefaultSidebar, Sidebar, THEME } from "@excalidraw/excalidraw";
+import React, { useState } from "react";
+import { DefaultSidebar, Sidebar } from "@excalidraw/excalidraw";
 import {
   messageCircleIcon,
   presentationIcon,
 } from "@excalidraw/excalidraw/components/icons";
-import { LinkButton } from "@excalidraw/excalidraw/components/LinkButton";
-import { useUIAppState } from "@excalidraw/excalidraw/context/ui-appState";
+
+import type { ExcalidrawImperativeAPI } from "@excalidraw/excalidraw/types";
+
+import { CommentsPanel } from "./Comments/CommentsPanel";
+import { PresentationPanel } from "./Presentation/PresentationPanel";
+import { WorkspaceBar } from "./Workspaces/WorkspaceBar";
 
 import "./AppSidebar.scss";
 
-type SidebarPromoCopyProps = {
-  text: string;
-};
+import type {
+  CommentStatusFilter,
+  CommentThreadItem,
+} from "../data/commentsApi";
+import type { PresentationSlide } from "../hooks/usePresentationDeck";
+import type { WorkspaceBarProps } from "./Workspaces/WorkspaceBar";
 
-const SidebarPromoCopy = (props: SidebarPromoCopyProps) => {
-  return (
-    <div className="app-sidebar-promo-copy">
-      <div className="app-sidebar-promo-illustration" aria-hidden="true">
-        <svg
-          xmlns="http://www.w3.org/2000/svg"
-          viewBox="0 0 300 250"
-          className="app-sidebar-promo-heart"
-        >
-          <path
-            d="M 145 75
-           C 110 35, 60 55, 65 120
-           C 70 180, 140 190, 215 200
-           C 225 180, 260 110, 235 55
-           C 210 -5, 140 20, 160 105"
-            fill="none"
-            stroke="#D06B64"
-            strokeWidth="16"
-            strokeLinecap="round"
-          />
-        </svg>
+interface AppSidebarProps {
+  excalidrawAPI: ExcalidrawImperativeAPI | null;
+  activeWorkspaceId: string | null;
+  isAuthenticated: boolean;
+  presentationOrder: string[];
+  onPresentationOrderChange: (order: string[]) => void;
+  onStartPresentation: (
+    slides: PresentationSlide[],
+    startIndex: number,
+  ) => void;
+  comments: {
+    threads: CommentThreadItem[];
+    statusFilter: CommentStatusFilter;
+    showPins: boolean;
+    placingComment: boolean;
+    activeThreadId: string | null;
+    loading: boolean;
+    error: string | null;
+    onStatusFilterChange: (filter: CommentStatusFilter) => void;
+    onToggleShowPins: (show: boolean) => void;
+    onTogglePlacing: () => void;
+    onSelectThread: (thread: CommentThreadItem) => void;
+    onToggleResolve: (commentId: string, resolved: boolean) => Promise<void>;
+  };
+  onOpenWorkspaces: () => void;
+  onOpenAuth: () => void;
+  workspaceBar: WorkspaceBarProps | null;
+}
 
-        <div className="app-sidebar-promo-trial-note excalifont">
-          14 days of
-          <br />
-          free trial
-        </div>
-        <svg
-          className="app-sidebar-promo-trial-arrow"
-          viewBox="0 0 72 48"
-          fill="none"
-          xmlns="http://www.w3.org/2000/svg"
-        >
-          <path
-            d="M5 6C23 1 50 8 48 32"
-            stroke="currentColor"
-            strokeWidth="2"
-            strokeLinecap="round"
-          />
-          <path
-            d="M42 26L48 32L54 26"
-            stroke="currentColor"
-            strokeWidth="2"
-            strokeLinecap="round"
-            strokeLinejoin="round"
-          />
-        </svg>
-      </div>
-      <div className="app-sidebar-promo-text">{props.text}</div>
-    </div>
-  );
-};
-
-export const AppSidebar = () => {
-  const { theme, openSidebar } = useUIAppState();
+export const AppSidebar: React.FC<AppSidebarProps> = ({
+  excalidrawAPI,
+  activeWorkspaceId,
+  isAuthenticated,
+  presentationOrder,
+  onPresentationOrderChange,
+  onStartPresentation,
+  comments,
+  onOpenWorkspaces,
+  onOpenAuth,
+  workspaceBar,
+}) => {
+  const [isDocked, setIsDocked] = useState(true);
 
   return (
-    <DefaultSidebar>
+    <DefaultSidebar docked={isDocked} onDock={setIsDocked}>
       <DefaultSidebar.TabTriggers>
-        <Sidebar.TabTrigger
-          tab="comments"
-          style={{ opacity: openSidebar?.tab === "comments" ? 1 : 0.4 }}
-        >
+        <Sidebar.TabTrigger tab="comments" title="Comments">
           {messageCircleIcon}
         </Sidebar.TabTrigger>
-        <Sidebar.TabTrigger
-          tab="presentation"
-          style={{ opacity: openSidebar?.tab === "presentation" ? 1 : 0.4 }}
-        >
+        <Sidebar.TabTrigger tab="presentation" title="Presentation">
           {presentationIcon}
         </Sidebar.TabTrigger>
       </DefaultSidebar.TabTriggers>
-      <Sidebar.Tab tab="comments">
-        <div className="app-sidebar-promo-container">
-          <div
-            className="app-sidebar-promo-image"
-            style={{
-              ["--image-source" as any]: `url(/sidebar-comments-promo-${
-                theme === THEME.DARK ? "dark" : "light"
-              }.jpg)`,
-              opacity: 0.9,
-            }}
-          />
-          <SidebarPromoCopy text="Make comments with Excalidraw+" />
-          <LinkButton
-            href={`${
-              import.meta.env.VITE_APP_PLUS_LP
-            }/plus?utm_source=excalidraw&utm_medium=app&utm_content=comments_promo#excalidraw-redirect`}
-          >
-            Sign up now
-          </LinkButton>
-        </div>
+      <Sidebar.Tab tab="comments" className="px-3">
+        <CommentsPanel
+          workspaceId={activeWorkspaceId}
+          isAuthenticated={isAuthenticated}
+          threads={comments.threads}
+          statusFilter={comments.statusFilter}
+          showPins={comments.showPins}
+          placingComment={comments.placingComment}
+          activeThreadId={comments.activeThreadId}
+          loading={comments.loading}
+          error={comments.error}
+          onStatusFilterChange={comments.onStatusFilterChange}
+          onToggleShowPins={comments.onToggleShowPins}
+          onTogglePlacing={comments.onTogglePlacing}
+          onSelectThread={comments.onSelectThread}
+          onToggleResolve={comments.onToggleResolve}
+          onOpenWorkspaces={onOpenWorkspaces}
+          onOpenAuth={onOpenAuth}
+        />
       </Sidebar.Tab>
       <Sidebar.Tab tab="presentation" className="px-3">
-        <div className="app-sidebar-promo-container">
-          <div
-            className="app-sidebar-promo-image"
-            style={{
-              ["--image-source" as any]: `url(/sidebar-presentation-promo-${
-                theme === THEME.DARK ? "dark" : "light"
-              }.jpg)`,
-              opacity: 0.7,
-            }}
-          />
-          <SidebarPromoCopy text="Create presentation with Excalidraw+" />
-          <LinkButton
-            href={`${
-              import.meta.env.VITE_APP_PLUS_LP
-            }/plus?utm_source=excalidraw&utm_medium=app&utm_content=presentations_promo#excalidraw-redirect`}
-          >
-            Sign up now
-          </LinkButton>
-        </div>
+        <PresentationPanel
+          excalidrawAPI={excalidrawAPI}
+          presentationOrder={presentationOrder}
+          onOrderChange={onPresentationOrderChange}
+          onStartPresentation={onStartPresentation}
+        />
       </Sidebar.Tab>
+      {workspaceBar && <WorkspaceBar {...workspaceBar} />}
     </DefaultSidebar>
   );
 };

@@ -8,4 +8,6 @@
  */
 export const APP_ROUTES = {
   excalidrawPlusExport: "/excalidraw-plus-export",
+  workspace: "/w/(.*)",
+  share: "/share/(.*)",
 } as const;

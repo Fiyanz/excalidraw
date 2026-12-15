@@ -103,6 +103,16 @@ export const isInteractive = (target: Element | EventTarget | null) => {
   );
 };
 
+const WRITABLE_INPUT_TYPES = new Set([
+  "text",
+  "number",
+  "password",
+  "search",
+  "email",
+  "url",
+  "tel",
+]);
+
 export const isWritableElement = (
   target: Element | EventTarget | null,
 ): target is
@@ -118,12 +128,20 @@ export const isWritableElement = (
       target instanceof targetWindow.HTMLBRElement || // newline in wysiwyg
       target instanceof targetWindow.HTMLTextAreaElement ||
       (target instanceof targetWindow.HTMLInputElement &&
-        (target.type === "text" ||
-          target.type === "number" ||
-          target.type === "password" ||
-          target.type === "search")) ||
+        WRITABLE_INPUT_TYPES.has(target.type)) ||
       (target instanceof targetWindow.HTMLElement &&
         target.closest(".cm-editor") !== null))
+  );
+};
+
+export const isInsideShortcutIsolatedElement = (
+  target: Element | EventTarget | null,
+): boolean => {
+  const targetWindow = getTargetWindow(target);
+  return (
+    !!targetWindow &&
+    target instanceof targetWindow.Element &&
+    target.closest("[data-prevent-excalidraw-shortcuts]") !== null
   );
 };
 

@@ -50,6 +50,7 @@ import {
   getFontString,
   getNearestScrollableContainer,
   isInputLike,
+  isInsideShortcutIsolatedElement,
   isToolIcon,
   isWritableElement,
   sceneCoordsToViewportCoords,
@@ -5172,6 +5173,13 @@ class App extends React.Component<AppProps, AppState> {
               : value;
           },
         });
+      }
+
+      if (
+        event.key !== KEYS.ESCAPE &&
+        isInsideShortcutIsolatedElement(event.target)
+      ) {
+        return;
       }
 
       if (!isInputLike(event.target)) {

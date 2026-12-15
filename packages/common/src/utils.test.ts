@@ -7,6 +7,7 @@ import {
   getNearestScrollableContainer,
   isDeepEqual,
   isInputLike,
+  isInsideShortcutIsolatedElement,
   isInteractive,
   isToolIcon,
   isTransparent,
@@ -163,6 +164,52 @@ describe("@excalidraw/common/utils", () => {
       expect(getNearestScrollableContainer(textarea)).toBe(iframeDocument);
 
       iframe.remove();
+    });
+  });
+
+  describe("isWritableElement()", () => {
+    it("recognizes email, url, tel, and text inputs as writable", () => {
+      for (const type of [
+        "text",
+        "number",
+        "password",
+        "search",
+        "email",
+        "url",
+        "tel",
+      ]) {
+        const input = document.createElement("input");
+        input.type = type;
+        expect(isWritableElement(input)).toBe(true);
+      }
+
+      const checkbox = document.createElement("input");
+      checkbox.type = "checkbox";
+      expect(isWritableElement(checkbox)).toBe(false);
+    });
+  });
+
+  describe("isInsideShortcutIsolatedElement()", () => {
+    it("returns true for elements inside data-prevent-excalidraw-shortcuts", () => {
+      const container = document.createElement("div");
+      container.setAttribute("data-prevent-excalidraw-shortcuts", "true");
+      const button = document.createElement("button");
+      const input = document.createElement("input");
+      input.type = "email";
+      container.append(button, input);
+      document.body.append(container);
+
+      const outsideButton = document.createElement("button");
+      document.body.append(outsideButton);
+
+      expect(isInsideShortcutIsolatedElement(container)).toBe(true);
+      expect(isInsideShortcutIsolatedElement(button)).toBe(true);
+      expect(isInsideShortcutIsolatedElement(input)).toBe(true);
+      expect(isInsideShortcutIsolatedElement(outsideButton)).toBe(false);
+      expect(isInsideShortcutIsolatedElement(null)).toBe(false);
+
+      container.remove();
+      outsideButton.remove();
     });
   });
 
