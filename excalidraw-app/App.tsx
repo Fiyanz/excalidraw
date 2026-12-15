@@ -10,6 +10,7 @@ import {
   ExcalidrawAPIProvider,
   useExcalidrawAPI,
 } from "@excalidraw/excalidraw";
+import { Analytics } from "@vercel/analytics/react";
 import { trackEvent } from "@excalidraw/excalidraw/analytics";
 import { getDefaultAppState } from "@excalidraw/excalidraw/appState";
 import { CommandPalette } from "@excalidraw/excalidraw/components/CommandPalette/CommandPalette";
@@ -1643,6 +1644,7 @@ const ExcalidrawApp = () => {
           </Provider>
         )}
       </AuthProvider>
+      <Analytics />
     </TopErrorBoundary>
   );
 };
